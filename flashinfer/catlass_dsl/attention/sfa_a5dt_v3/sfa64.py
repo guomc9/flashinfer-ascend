@@ -3221,9 +3221,13 @@ def _native_sparse_launch(
     aiv_rows = group_rows // 2
     output = torch.empty(query.shape, dtype=query.dtype, device=query.device)
 
-    # This specialization exposes only attention output. Keep ABI placeholders small.
-    max_out = _placeholder(query.device, torch.float32)
-    sum_out = max_out
+    if return_lse:
+        # _emit_stats writes one row per AIV half of each padded head chunk.
+        stats_shape = (total * head_chunks * 2, aiv_rows)
+        max_out = torch.empty(stats_shape, dtype=torch.float32, device=query.device)
+        sum_out = torch.empty_like(max_out)
+    else:
+        max_out = sum_out = _placeholder(query.device, torch.float32)
     sink_view = None if sinks is None else sinks.view(heads, 1)
     # Each core reuses its three workspace slots across pipeline ticks.
     qk_dim = DIM_QK if has_rope else DIM_NOPE
@@ -3270,6 +3274,14 @@ def _native_sparse_launch(
         scale,
         compile_only=compile_only,
     )
+
+    if return_lse:
+        # Drop the padding on each query before exposing the singleton KV-head axis.
+        padded_shape = (*query.shape[:-2], head_chunks * group_rows)
+        kv_head_axis = 1 if layout == "BSND" else 0
+        maxima = max_out.view(padded_shape)[..., :heads].unsqueeze(kv_head_axis).contiguous()
+        sums = sum_out.view(padded_shape)[..., :heads].unsqueeze(kv_head_axis).contiguous()
+        return output, maxima, sums
 
     empty = torch.empty((0,), dtype=torch.float32, device=query.device)
     return output, empty, empty
