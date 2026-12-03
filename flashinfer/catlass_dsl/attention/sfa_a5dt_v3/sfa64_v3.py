@@ -6,6 +6,9 @@ from .sfa_row_order import order_sfa_rows
 from .map_compact import map_sfa_rows_compact
 from .bucket_v3 import bucket_rows
 
+if not hasattr(tla.arch, "warp_reduce_sync"):
+    from .order_220 import map_rows_220 as map_sfa_rows_compact, bucket_rows_220 as bucket_rows
+
 
 @tla.kernel
 def sfa64_model_v3(

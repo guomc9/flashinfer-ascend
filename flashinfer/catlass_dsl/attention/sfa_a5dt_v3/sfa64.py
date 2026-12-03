@@ -158,15 +158,16 @@ def _nz_params(p_ub):
 # ---------------------------------------------------------------------------------------------
 # `_StableOnlineSoftmaxVector`（向量 softmax 基类）
 # ---------------------------------------------------------------------------------------------
+_ROUND_NEAREST = getattr(tla.params.RoundMode, "CAST_RINT", tla.params.RoundMode.CAST_ROUND)
 _CAST_EVEN = tla.params.CastParams(
     reg_slot=tla.params.RegSlot.ZERO,
     sat_mode=tla.params.SatMode.NOSAT,
-    round_mode=tla.params.RoundMode.CAST_RINT,
+    round_mode=_ROUND_NEAREST,
 )
 _CAST_ODD = tla.params.CastParams(
     reg_slot=tla.params.RegSlot.ONE,
     sat_mode=tla.params.SatMode.NOSAT,
-    round_mode=tla.params.RoundMode.CAST_RINT,
+    round_mode=_ROUND_NEAREST,
 )
 
 
@@ -252,13 +253,19 @@ void update_o_row(uint64_t dst_addr, uint64_t pv_addr, vector_float b,
 """
 
 
-@tla.extern(source=UPDATE_O_SOURCE)
-def update_o_row(
-    dst: tla.Pointer[tla.Float32, tla.AddressSpace.ub],
-    pv: tla.Pointer[tla.Float32, tla.AddressSpace.ub],
-    b: tla.VectorSSA[tla.Float32],
-    cols: tla.Int32,
-) -> None: ...
+_VECTOR_EXTERN = hasattr(tla.arch, "warp_reduce_sync")
+if not _VECTOR_EXTERN:
+    # The 2.2.0 extern ABI accepts UB pointers. Use Flash Lab's equivalent
+    # row epilogue on that runtime (the version distributed with 0.2.8).
+    from flash_lab_dsl.operators._sparse_forward._forward_vector import accumulate_rows
+else:
+    @tla.extern(source=UPDATE_O_SOURCE)
+    def update_o_row(
+        dst: tla.Pointer[tla.Float32, tla.AddressSpace.ub],
+        pv: tla.Pointer[tla.Float32, tla.AddressSpace.ub],
+        b: tla.VectorSSA[tla.Float32],
+        cols: tla.Int32,
+    ) -> None: ...
 
 
 class _StableOnlineSoftmaxVector:
@@ -539,38 +546,43 @@ class _StableOnlineSoftmaxVector:
         )
 
     # --- update_o：非首块 PV 的在线累加 ---------------------------------------------------
-    @tla.jit
-    def update_o(self, pv_ch, sm_exp_buf):
-        """Non-first PV tile: res_o = res_o * exp(old_max-new_max) + P_i @ V_i."""
-        tile_d = self.tile_d
-        res_o = tla.tile_view(
-            self.res_o,
-            tla.make_shape(self.tile_vec_m, tile_d),
-            tla.make_coord(0, 0),
-        )
-        pv = tla.tile_view(
-            pv_ch, tla.make_shape(self.tile_vec_m, tile_d), tla.make_coord(0, 0)
-        )
-        with tla.vec.func(mode="simd"):
-            # 行循环保留为运行期循环（`for (i<32)`），列方向由 extern 内展开。
-            for row in tla.range(self.tile_vec_m):
-                exp_b = tla.tile_view(
-                    sm_exp_buf, tla.make_shape(1), tla.make_coord(row)
-                ).load(
-                    tla.params.NormalLoadParams(
-                        load_dist=tla.params.LoadDist.DIST_BRC_B32
+    if not _VECTOR_EXTERN:
+        @tla.jit
+        def update_o(self, pv_ch, sm_exp_buf):
+            accumulate_rows(self.res_o.ptr, pv_ch.ptr, sm_exp_buf.ptr, tla.Int32(self.tile_vec_m))
+    else:
+        @tla.jit
+        def update_o(self, pv_ch, sm_exp_buf):
+            """Non-first PV tile: res_o = res_o * exp(old_max-new_max) + P_i @ V_i."""
+            tile_d = self.tile_d
+            res_o = tla.tile_view(
+                self.res_o,
+                tla.make_shape(self.tile_vec_m, tile_d),
+                tla.make_coord(0, 0),
+            )
+            pv = tla.tile_view(
+                pv_ch, tla.make_shape(self.tile_vec_m, tile_d), tla.make_coord(0, 0)
+            )
+            with tla.vec.func(mode="simd"):
+                # 行循环保留为运行期循环（`for (i<32)`），列方向由 extern 内展开。
+                for row in tla.range(self.tile_vec_m):
+                    exp_b = tla.tile_view(
+                        sm_exp_buf, tla.make_shape(1), tla.make_coord(row)
+                    ).load(
+                        tla.params.NormalLoadParams(
+                            load_dist=tla.params.LoadDist.DIST_BRC_B32
+                        )
                     )
-                )
-                # 整行交给 extern，内部每 64 lane 一条 `asc_madd`（单次舍入），
-                # 替代 `tla.mul` + `tla.add` 两条。res_o/pv 的视图 coord 为 (0,0)，
-                # 故 `.ptr` 即缓冲基址（tile_view 的 ptr 不折叠视图偏移，
-                # 见 TlaLowerPtrPass.cpp:30-40），行偏移在此显式加上。
-                update_o_row(
-                    res_o.ptr + row * tile_d,
-                    pv.ptr + row * tile_d,
-                    exp_b,
-                    tile_d,
-                )
+                    # 整行交给 extern，内部每 64 lane 一条 `asc_madd`（单次舍入），
+                    # 替代 `tla.mul` + `tla.add` 两条。res_o/pv 的视图 coord 为 (0,0)，
+                    # 故 `.ptr` 即缓冲基址（tile_view 的 ptr 不折叠视图偏移，
+                    # 见 TlaLowerPtrPass.cpp:30-40），行偏移在此显式加上。
+                    update_o_row(
+                        res_o.ptr + row * tile_d,
+                        pv.ptr + row * tile_d,
+                        exp_b,
+                        tile_d,
+                    )
 
     # --- _softmax_fold_loop：逐行写非归一化权重与指数和 -----------------------------------
     @tla.jit
@@ -2283,6 +2295,7 @@ class _SparseFlashAttentionKernel:
         update_o = self.vector.update_o
         write_empty_query = self._write_empty_query
         emit_stats = self._emit_stats
+        state_base_of = self.vector.state_base
         state_slot_of = self.vector.state_slot
         output_tile = self._output_tile
         head_count = self.head_count
@@ -2321,7 +2334,7 @@ class _SparseFlashAttentionKernel:
             elif first != 0:
                 init_o(pv)
             else:
-                update_o(pv, state_slot_of(sm_exp_tb, slot))
+                update_o(pv, state_base_of(sm_exp_tb, slot))
             tla.cross_core_set_flag(pv_free, tla.pipes.VECTOR)
         if last != 0:
             if valid_n == 0:
