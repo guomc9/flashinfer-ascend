@@ -197,3 +197,39 @@ def test_smlag_matches_independent_autograd(use_rope, full_tile):
     empty = norm.new_empty(0)
     expected = (*gradients[:3], empty, empty, norm, *gradients[3:])
     _assert_gradients(actual, expected)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("use_rope", [False, True], ids=["no_rope", "three_way_rope"])
+def test_smlag_uncompressed_dual_bank_matches_boundary(use_rope):
+    from flashinfer.catlass_dsl.attention.smlag_a5dt import smlag as smlag_module
+
+    generator = torch.Generator().manual_seed(91)
+    rows, original_rows, compressed_rows = 129, 256, 2177
+    query = _sample((1, rows, 64, 512), generator).npu()
+    dy = _sample(query.shape, generator).npu()
+    out = _sample(query.shape, generator).npu()
+    original = _sample((1, original_rows, 1, 512), generator).npu()
+    compressed = _sample((1, compressed_rows, 1, 512), generator).npu()
+    lse = torch.full((1, 1, rows, 64), 4.0, device=query.device)
+    indices = torch.arange(2048).flip([0]).repeat(rows, 1)
+    indices[:, -1] = indices[:, 0]
+    indices = indices.int().view(1, rows, 1, 2048).npu()
+    rope = ()
+    if use_rope:
+        rope = tuple(_sample((*tensor.shape[:-1], 64), generator).npu()
+                     for tensor in (query, original, compressed))
+    scale = (576 if use_rope else 512) ** -0.5
+
+    expected = smlag_module._boundary_grad(
+        query, dy, out, lse, None, compressed, compressed, indices, scale,
+        original=original, qr=rope[0] if use_rope else None,
+        kr=rope[2] if use_rope else None, original_rope=rope[1] if use_rope else None,
+        used_q=rows, used_kv=compressed_rows, used_original=original_rows,
+        residual=0, cmp_ratio=1,
+    )
+    actual = smlag_a5dt.run_smlag(
+        query, dy, out, lse, original, compressed, indices, scale, *rope, cmp_ratio=1,
+    )
+    _assert_gradients(actual, expected)

@@ -3,8 +3,10 @@ import catlass.tla as tla
 import torch
 
 from .._sparse_grad_common._attention_device import attention_device
-from .._sparse_grad_common._attention_grad_boundary import _boundary_grad, _sequence_value
-from .._sparse_grad_common._attention_grad_pipeline import _stage
+from .._sparse_grad_common._attention_grad_boundary import (
+    _boundary_grad, _prepare_causal_prefix_grad, _sequence_value,
+)
+from .._sparse_grad_common._attention_grad_pipeline import _prepare_causal_indices, _stage
 from .._sparse_grad_common._attention_grad_rope import _smlag_rope_cvc
 from .kernels import _smlag_cvc
 
@@ -35,14 +37,14 @@ def sparse_flash_mla_grad(
         and cmp_sparse_indices.shape == (1, query.shape[1], 1, 2048)
     )
     if (not fixed_model_shape or torch.are_deterministic_algorithms_enabled()
-            or cmp_ratio != 4
+            or cmp_ratio not in (1, 4)
             or (layout_q, layout_kv, ori_mask_mode, cmp_mask_mode, ori_win_left, ori_win_right)
             != ("BSND", "BSND", 4, 3, 127, 0)
             or any(t is not None for t in (ori_sparse_indices, cu_seqlens_q,
                                            cu_seqlens_ori_kv, cu_seqlens_cmp_kv, sinks))):
         raise ValueError(
             "CATLASS SMLAG supports only BSND BF16 with B=1, N1=64, D=512, "
-            "TopK=2048, cmp_ratio=4, SWA=128 and two KV banks"
+            "TopK=2048, cmp_ratio=1 or 4, SWA=128 and two KV banks"
         )
 
     cmp_ratio = int(cmp_ratio)
@@ -75,7 +77,7 @@ def sparse_flash_mla_grad(
     used_q = _sequence_value(seqused_q, rows, rows, device, "seqused_q")
     used_ori = _sequence_value(seqused_ori_kv, original_rows, original_rows, device, "seqused_ori_kv")
     used_cmp = _sequence_value(seqused_cmp_kv, compressed_rows, compressed_rows, device, "seqused_cmp_kv")
-    if cmp_residual_kv is None:
+    if cmp_ratio == 4 and cmp_residual_kv is None:
         raise ValueError("cmp_residual_kv is required for compressed causal attention with ratio 4")
     residual = _sequence_value(cmp_residual_kv, cmp_ratio - 1, 0, device, "cmp_residual_kv")
     counts = []
@@ -87,7 +89,19 @@ def sparse_flash_mla_grad(
             lengths = lengths.view(rows).clamp(max=maximum)
         counts.append(lengths)
     first_visible = used_cmp * cmp_ratio + residual - rows + 1
-    if (used_q != rows or rows == 0 or first_visible // cmp_ratio < topk
+    fused_uncompressed = (
+        cmp_ratio == 1 and used_q == rows and rows > _PRECISE_PREFIX_ROWS
+        and used_ori == original_rows and used_ori >= rows
+        and used_cmp == compressed_rows and used_cmp >= max(rows, topk)
+        and all(length is None for length in counts)
+    )
+    if fused_uncompressed and use_rope:
+        return _smlag_rope_full(
+            query, d_out, out, lse, ori_kv, cmp_kv, cmp_sparse_indices, softmax_scale,
+            query_rope, ori_key_rope, cmp_key_rope, first_visible, used_cmp, residual,
+            fused_prefix=True,
+        )
+    if not fused_uncompressed and (cmp_ratio == 1 or used_q != rows or rows == 0 or first_visible // cmp_ratio < topk
             or used_ori != original_rows or used_ori - rows < 127
             or any(length is not None for length in counts)):
         return _boundary_grad(query, d_out, out, lse, None, cmp_kv, cmp_kv,
@@ -119,13 +133,23 @@ def sparse_flash_mla_grad(
     status = torch.empty((rows, 2), dtype=torch.int32, device=device)
     partial = scratch((2, rows, topk))
     with torch.npu.device(device):
+        prefix_counts = status
+        if fused_uncompressed:
+            prefix_counts = indices.new_empty(rows)
+            status = indices.new_empty(rows)
+            safe = torch.empty_like(indices)
+            _stage(_prepare_causal_indices, (indices, safe, prefix_counts, status),
+                   (tla.Int32(first_visible),))
+            indices = safe
         _stage(_smlag_cvc, (
             q, dy, ori, cmp, indices, dq.view(-1, dim), accum, lse.flatten(), saved_out,
-            partial.flatten(), dori.view(-1, dim), dcmp.view(-1, dim), norms.view(rows, topk), status, status,
+            partial.flatten(), dori.view(-1, dim), dcmp.view(-1, dim), norms.view(rows, topk), status, prefix_counts,
         ), (tla.Int32(first_visible), tla.Float32(softmax_scale), tla.Int32(0), tla.Int32(rows)),
-           constants=(capabilities.l2_bytes, False, window_pad),
+           constants=(capabilities.l2_bytes, fused_uncompressed, window_pad),
            blocks=min(rows, 32, capabilities.mixed_blocks))
     if status.cpu().amin().item() < 0:
+        if fused_uncompressed:
+            raise ValueError("active sparse index is outside its query's visible KV range")
         del accum, partial, dq, dori, dcmp, norms
         return _boundary_grad(query, d_out, out, lse, None, cmp_kv, cmp_kv, cmp_sparse_indices,
                               softmax_scale, original=ori_kv, used_q=used_q, used_kv=used_cmp,
@@ -134,7 +158,7 @@ def sparse_flash_mla_grad(
 
 
 def _smlag_rope_full(query, dy, out, lse, original, compressed, indices, scale,
-                     qr, original_rope, compressed_rope, first_visible, used_cmp, residual):
+                     qr, original_rope, compressed_rope, first_visible, used_cmp, residual, *, fused_prefix=False):
     """Accumulate SWA and compressed gradients in FP32 and write all nine public outputs."""
     _, rows, heads, dim = query.shape
     capabilities = attention_device(query.device)
@@ -154,6 +178,18 @@ def _smlag_rope_full(query, dy, out, lse, original, compressed, indices, scale,
     kv_grad = query.new_empty((token_rows, dim), dtype=torch.float32)
     rope_grad = query.new_empty((token_rows, rope_dim), dtype=torch.float32)
     norms = lse.new_empty(indices.shape)
+    prefix_rows = _PRECISE_PREFIX_ROWS if fused_prefix else 0
+    if fused_prefix:
+        kv_grad.zero_()
+        rope_grad.zero_()
+        norms.zero_()
+        _prepare_causal_prefix_grad(
+            query[0], dy[0], lse.view(rows, heads), None, compressed[0, :, 0],
+            indices.view(rows, topk), scale, qr[0], compressed_rope[0, :, 0], dq[0], dqr[0],
+            kv_grad, rope_grad, prefix_rows, window=original[0, -swa_rows:, 0],
+            window_rope=original_rope[0, -swa_rows:, 0], window_pad=window_pad,
+            norms=norms.view(rows, topk),
+        )
     status = indices.new_empty((rows, 2))
     with torch.npu.device(query.device):
         _stage(_smlag_rope_cvc, (
@@ -164,9 +200,11 @@ def _smlag_rope_full(query, dy, out, lse, original, compressed, indices, scale,
             out.view(-1, dim), dori.view(-1, dim), dcmp.view(-1, dim), dori_rope.view(-1, rope_dim),
             dcmp_rope.view(-1, rope_dim), norms.view(rows, topk), status,
         ), (tla.Int32(first_visible), tla.Float32(scale)),
-           constants=(capabilities.l2_bytes, resident_blocks, 0, window_pad),
+           constants=(capabilities.l2_bytes, resident_blocks, prefix_rows, window_pad),
            blocks=min(rows, resident_blocks))
-    if status.cpu().amin().item() < 0:
+    if status[prefix_rows:].cpu().amin().item() < 0:
+        if fused_prefix:
+            raise ValueError("active sparse index is outside its query's visible KV range")
         del kv_grad, rope_grad, dq, dqr, dori, dcmp, dori_rope, dcmp_rope, norms
         return _boundary_grad(query, dy, out, lse, None, compressed, compressed, indices, scale,
                               original=original, qr=qr, kr=compressed_rope, original_rope=original_rope,
@@ -177,12 +215,15 @@ def _smlag_rope_full(query, dy, out, lse, original, compressed, indices, scale,
 
 
 def run_smlag(query, d_out, out, lse, ori_kv, cmp_kv, cmp_indices, scale,
-              query_rope=None, ori_key_rope=None, cmp_key_rope=None):
-    """Run the model-specialized SMLAG path."""
-    cmp_residual_kv = query.new_zeros(1, dtype=torch.int32)
+              query_rope=None, ori_key_rope=None, cmp_key_rope=None, *, cmp_ratio=4,
+              cmp_residual_kv=None):
+    """Run the model-specialized SMLAG path with compression ratio 1 or 4."""
+    if cmp_ratio != 1 and cmp_residual_kv is None:
+        cmp_residual_kv = query.new_zeros(1, dtype=torch.int32)
+    cmp_mask = 0 if cmp_kv is None else 3
     return sparse_flash_mla_grad(
         query, d_out, out, lse, ori_kv, cmp_kv, None, cmp_indices, None, None, None,
         None, None, None, cmp_residual_kv,
-        None, None, None, None, scale, 4, 4, 3, 127, 0, "BSND", "BSND",
+        None, None, None, None, scale, cmp_ratio, 4, cmp_mask, 127, 0, "BSND", "BSND",
         query_rope=query_rope, ori_key_rope=ori_key_rope, cmp_key_rope=cmp_key_rope,
     )
