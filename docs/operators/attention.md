@@ -13,6 +13,7 @@
 | MLA sparse | `sparse_flash_attention` | Ascend910B/Ascend910C 共用 arch22、本仓 AOT-only；没有同 op 的 CANN/Triton 生产实现 |
 | C4A4 分页 GQA | `quant_flash_attn_metadata`、`quant_flash_attn` | 面向 Ascend950 的 AICPU 调度与 Ascend C AOT 实现 |
 | 分组 QKV 重排 | `permute_qkv(q, k, v, split_size)` | Ascend910B/Ascend910C，arch22 向量核 AOT |
+| 稀疏 Key 索引选择 | [`lightning_indexer`](sparse_indexer.md#lightningindexer) | Ascend950 CATLASS DSL JIT，单序列 BSND/TND，返回 TopK Key 索引 |
 
 普通 single 的 auto 会读取全局默认，普通 batch Tensor 的非 reference plan 分支固定请求 cann；它们不是任意后端的统一占位接口。完整规则见 [后端路由](../concepts/backend-routing.md)。
 
@@ -183,10 +184,3 @@ Ascend950 上可以在同一张 ACLGraph 中先调用 `quant_flash_attn_metadata
 混合 BatchAttention、量化 KV provider 和完整上游 MLA/sparse/POD wrapper 尚未形成默认 NPU 产品面。保留的 Host 合同不是可运行后端说明；接口与图扩展目标集中在 [规划](../roadmap.md)。
 
 源码：[single 前端](../../flashinfer/_single_attention.py)、[batch 前端](../../flashinfer/attention/public_batch.py)、[CATLASS 声明](../../flashinfer/ascendc/attention/single_prefill_catlass/implementation.py)、[SFA 公共定义](../../flashinfer/operators/attention/sparse_flash_attention/operator.py)、[SFA 声明/runner](../../flashinfer/ascendc/attention/sparse_flash_attention/)。
-
-### LightningIndexer
-
-`flashinfer.lightning_indexer(query, key, weights, *, sparse_count=2048, backend="catlass_dsl")`
-返回每行因果可见 Key 的 TopK 索引，输出为 int32，空位填 -1，索引集合无排序保证。
-Ascend950 实现支持连续的 FP16/BF16 BSND（B=1）或单序列 TND 输入。Query 有 32 个头，Key 有一个头，D=128，weights 的形状等于 Query 去掉最后一维。
-S1 支持 1K–64K，S2 支持 1K–1M，长度均为 1K 的倍数，1K=1024。右对齐因果掩码下，第 i 行可见的 Key 数量为 `clamp(S2-S1+i+1, 0, S2)`。

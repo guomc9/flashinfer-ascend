@@ -134,3 +134,22 @@ empty_score, paged_region_ids = flashinfer.index_region_score(
 ```
 
 实现见 [IRS 公共定义](../../flashinfer/operators/attention/index_region_score/operator.py) 和 [Ascend950 后端声明](../../flashinfer/ascendc/attention/index_region_score/implementation.py)。
+
+## LightningIndexer
+
+`flashinfer.lightning_indexer` 对每一行 Query 选择得分最高的可见 Key，返回序列内从 0 开始的 Key 索引。对 Query 行 `i` 和 Key 行 `j`，得分为 `sum_h(weights[i,h] * relu(dot(query[i,h], key[j,0])))`。因果掩码右对齐，行号 `i` 从 0 开始，可见 Key 数为 `min(S2, max(0, S2 - S1 + i + 1))`。
+
+| 张量 | BSND（B=1） | 单序列 TND |
+| --- | --- | --- |
+| query | `[1,S1,32,128]` | `[S1,32,128]` |
+| key | `[1,S2,1,128]` | `[S2,1,128]` |
+| weights | `[1,S1,32]` | `[S1,32]` |
+| 输出索引（int32） | `[1,S1,1,2048]` | `[S1,1,2048]` |
+
+Ascend950 CATLASS DSL 后端要求三个输入位于同一 NPU，使用相同的 FP16 或 BF16 类型，且存储为连续物理 ND。四维 TorchNPU 张量可能带 NCHW 标签，可用 `torch_npu.npu_format_cast(t, 2)` 显式转为 ND。接口接受的 S1 为 1K–64K、S2 为 1K–1M，两者均按 1K 对齐（1K=1024，1M=1024K）。
+
+```python
+indices = flashinfer.lightning_indexer(query, key, weights, backend="catlass_dsl")
+```
+
+`sparse_count` 当前固定为 2048。有效索引的顺序无保证，可见 Key 少于 2048 时空位填 -1。可通过 `out=` 复用同设备、同形状的连续 ND int32 缓冲区。
