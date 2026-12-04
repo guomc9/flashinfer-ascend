@@ -12,8 +12,18 @@ def test_lightning_indexer_topk(dtype, packed):
     generator = torch.Generator().manual_seed(42)
     q, k, w = (torch.randn(shape, dtype=getattr(torch, dtype), generator=generator)
                for shape in ((1024, 32, 128), (4096, 1, 128), (1024, 32)))
-    inputs = tuple((x if packed else x.unsqueeze(0)).npu() for x in (q, k, w))
-    actual = flashinfer.lightning_indexer(*inputs, backend="catlass_dsl").cpu()
+    stream = torch.npu.Stream()
+    with torch.npu.stream(stream):
+        inputs = tuple(torch_npu.npu_format_cast((x if packed else x.unsqueeze(0)).npu(), 2)
+                       for x in (q, k, w))
+        result = flashinfer.lightning_indexer(*inputs, backend="catlass_dsl")
+        supplied = torch_npu.npu_format_cast(torch.full_like(result, -2), 2)
+        returned = flashinfer.lightning_indexer(*inputs, out=supplied, backend="catlass_dsl")
+        assert returned is supplied
+        snapshot = (result.clone(), supplied.clone())
+    torch.npu.current_stream().wait_stream(stream)
+    actual, out = (t.cpu() for t in snapshot)
+    torch.testing.assert_close(out, actual, atol=0, rtol=0)
     assert actual.dtype == torch.int32
     assert actual.shape == (*inputs[0].shape[:-2], 1, 2048)
     for row in (0, 511, 1023):

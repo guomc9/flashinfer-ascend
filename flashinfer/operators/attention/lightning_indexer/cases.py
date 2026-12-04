@@ -13,4 +13,4 @@ def sample(torch, torch_npu, *, dtype, packed):
     w = torch.ones((*shape, 32), dtype=dtype)
     keys = torch.arange(2048, dtype=torch.int32)
     visible = keys.expand(1024, -1).masked_fill(keys > torch.arange(1024)[:, None], -1)
-    return (q.npu(), k.npu(), w.npu()), {}, visible.reshape(*shape, 1, 2048)
+    return tuple(torch_npu.npu_format_cast(t.npu(), 2) for t in (q, k, w)), {}, visible.reshape(*shape, 1, 2048)

@@ -1,6 +1,6 @@
 """Reviewed Ascend950 LightningIndexer dispatch contract."""
 
-from flashinfer.runtime import CapabilitySpec, InputSignature
+from flashinfer.runtime import CapabilityCase, CapabilitySpec, InferenceSpec, InputSignature
 from tests.inventory import ReviewedKernel
 
 
@@ -10,11 +10,14 @@ KERNELS = (
         CapabilitySpec(
             op="attention.lightning_indexer", dtypes=("float16", "bfloat16", "int32"),
             soc_models=("Ascend950",), physical_layouts=("ND",),
+            cases=(CapabilityCase(name="dense_causal_topk", compute_dtypes=("float16", "bfloat16"),
+                                  accumulator_dtypes=("float32",), causal_values=(True,)),),
             specializations=(("tensor_contract", ("supported",)),),
         ),
         backend="catlass_dsl", source=("catlass_dsl", "Ascend950"),
         smoke_signature=InputSignature(
             "attention.lightning_indexer", dtypes=("float16",) * 3 + ("int32",),
+            inference=InferenceSpec(compute_dtype="float16", accumulator_dtype="float32", causal=True),
             shapes=((1024, 32, 128), (4096, 1, 128), (1024, 32), (1024, 1, 2048)),
             physical_layouts=("ND",) * 4, specializations=(("tensor_contract", "supported"),),
         ),

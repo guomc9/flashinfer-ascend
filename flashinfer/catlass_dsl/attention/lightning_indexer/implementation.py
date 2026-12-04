@@ -2,7 +2,7 @@
 
 from flashinfer.operators.attention.lightning_indexer.operator import OPERATOR
 from flashinfer.operators.author_api import CatlassDslImplementation, PythonKernel, Support
-from flashinfer.runtime import KernelConstraints
+from flashinfer.runtime import CapabilityCase, KernelConstraints
 
 from .runner import run
 
@@ -13,6 +13,8 @@ IMPLEMENTATION = CatlassDslImplementation(
     support=Support(
         dtypes=("float16", "bfloat16", "int32"), soc_models=("Ascend950",),
         physical_layouts=("ND",), contiguous=True,
+        cases=(CapabilityCase(name="dense_causal_topk", compute_dtypes=("float16", "bfloat16"),
+                              accumulator_dtypes=("float32",), causal_values=(True,)),),
         specializations=(("tensor_contract", ("supported",)),),
     ),
     constraints=KernelConstraints(
