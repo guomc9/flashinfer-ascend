@@ -1,0 +1,44 @@
+"""Exercise the public route and independently calculate causal score selections."""
+
+import pytest
+
+
+@pytest.mark.parametrize("dtype,packed", [("float16", False), ("bfloat16", True)])
+def test_lightning_indexer_topk(dtype, packed):
+    import torch
+    import torch_npu
+    import flashinfer
+
+    generator = torch.Generator().manual_seed(42)
+    q, k, w = (torch.randn(shape, dtype=getattr(torch, dtype), generator=generator)
+               for shape in ((1024, 32, 128), (4096, 1, 128), (1024, 32)))
+    inputs = tuple((x if packed else x.unsqueeze(0)).npu() for x in (q, k, w))
+    actual = flashinfer.lightning_indexer(*inputs, backend="catlass_dsl").cpu()
+    assert actual.dtype == torch.int32
+    assert actual.shape == (*inputs[0].shape[:-2], 1, 2048)
+    for row in (0, 511, 1023):
+        visible = len(k) - len(q) + row + 1
+        scores = ((q[row].float() @ k[:visible, 0].float().T).relu() * w[row, :, None].float()).sum(0)
+        expected = scores.argsort(descending=True, stable=True)[:2048].int().sort().values
+        torch.testing.assert_close(actual.reshape(-1, 2048)[row].sort().values, expected)
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_lightning_indexer_contract_and_dispatch(packed):
+    from types import SimpleNamespace
+    from flashinfer.operators.attention.lightning_indexer.operator import infer
+    from flashinfer.runtime import HardwareSignature, dispatch
+    from tests.inventory.lightning_indexer_catlass_dsl import KERNELS
+
+    prefix = () if packed else (1,)
+    def tensor(shape):
+        return SimpleNamespace(dtype="float16", device="npu:0", shape=prefix + shape)
+    args = dict(query=tensor((1024, 32, 128)), key=tensor((4096, 1, 128)),
+                weights=tensor((1024, 32)), sparse_count=2048)
+    result = infer(args, None)
+    assert result.outputs[0].shape == prefix + (1024, 1, 2048)
+    assert result.outputs[0].dtype == "int32"
+    (expected,) = KERNELS
+    chosen = dispatch(expected.smoke_signature, HardwareSignature("Ascend950", 32), backend="catlass_dsl")
+    assert chosen.kernel_id == expected.kernel_id
+    with pytest.raises(ValueError, match="sparse_count"):
+        infer(dict(args, sparse_count=0), None)
