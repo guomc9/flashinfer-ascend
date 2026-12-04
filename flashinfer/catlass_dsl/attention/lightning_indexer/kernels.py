@@ -6885,6 +6885,7 @@ def li_refine_compact_work(
 
 import re
 from contextvars import ContextVar
+from functools import lru_cache
 
 _li_compiling = ContextVar("flashinfer_li_compiling", default=False)
 
@@ -7027,8 +7028,8 @@ def _artifact(key, fn, args):
     return launch
 
 
-def _prepare(query, key, weights, qlens, klens, layout, sparse_mode, rows, max_k, tile_rows, raw_keys=False, native_weights=False, key_offsets=None):
-    """Return q2d, k2d, w2d, per-tile tables, per-row visible counts."""
+def _prepare(query, key, weights, klens, layout, rows, raw_keys=False, native_weights=False, key_offsets=None):
+    """Prepare contiguous operands and per-sequence key offsets."""
     n_head = query.shape[-2]
     head_dim = query.shape[-1]
     q2d = query.reshape(-1, head_dim).contiguous()
@@ -7075,12 +7076,20 @@ def _prepare(query, key, weights, qlens, klens, layout, sparse_mode, rows, max_k
                 ko += lk
             k2d = torch.cat(parts, dim=0) if parts else src[:0]
 
+    return q2d, k2d, w2d, kbase
+
+
+@lru_cache(maxsize=16)
+def _row_metadata(device, stream, layout, sparse_mode, rows, tile_rows, qlens, klens,
+                  kbase, skip_vis):
+    # The device tensors are immutable. A stream-specific cache prevents another
+    # stream observing the first transfer before it finishes.
     tile_koff, tile_vis = [], []
     vis_rows = []
-    for b in range(B):
+    for b in range(len(qlens)):
         lq, lk = qlens[b], klens[b]
         if layout == 0:
-            total = rows // B            # padded S1: every row block must be emitted
+            total = rows // len(qlens)            # padded S1: every row block must be emitted
         else:
             total = (lq + tile_rows - 1) // tile_rows * tile_rows
         ntile = total // tile_rows
@@ -7095,8 +7104,12 @@ def _prepare(query, key, weights, qlens, klens, layout, sparse_mode, rows, max_k
                 vmax = max(vmax, v)
             tile_koff.append(kbase[b])
             tile_vis.append(vmax)
-    row_vis = torch.tensor(vis_rows, dtype=torch.int32, device=query.device)
-    return q2d, k2d, w2d, tile_koff, tile_vis, row_vis, n_head, head_dim, tile_rows, vis_rows
+    work = [i for i, visible in enumerate(tile_vis) if visible > skip_vis]
+    def device_ints(values):
+        return torch.tensor(values, dtype=torch.int32, device=device)
+    return (device_ints(vis_rows), device_ints(tile_koff), device_ints(tile_vis),
+            device_ints(work), len(tile_vis), len(work), work[0] if work else 0,
+            min(tile_vis, default=0), 0 in vis_rows)
 
 
 def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_key=None,
@@ -7284,18 +7297,18 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
     native_weights = ((medium_sample or short_native_weights or max_k < 65536)
                       and not packed_mode
                       and weights.dtype in (torch.float16, torch.bfloat16))
-    q2d, k2d, w2d, tk, tv, row_vis, n_head, head_dim, tile_rows, vis_rows = _prepare(
-        query, key, weights, qlens, klens, layout, sparse_mode, rows, max_k, tile_rows,
-        raw_keys, native_weights, key_offsets=(ks if layout == 1 else None))
-    ntiles = len(tk)
+    q2d, k2d, w2d, kbase = _prepare(
+        query, key, weights, klens, layout, rows, raw_keys, native_weights, key_offsets=(ks if layout == 1 else None))
+    skip_vis = sparse_count if not (return_values or _return_scores) else 0
+    row_vis, tko, tvi, tile_work, ntiles, n_work, first_work, min_vis, has_zero = _row_metadata(
+        dev, torch.npu.current_stream(dev), layout, sparse_mode, rows, tile_rows,
+        tuple(qlens), tuple(klens), tuple(kbase), skip_vis)
     rows_scored = ntiles * tile_rows
 
     kpad = 16384
     max_k_pad = max(kpad, (max_k + kpad - 1) // kpad * kpad)
     scores = torch.empty((rows_scored, max_k_pad), dtype=torch.float32, device=dev)
     rng = torch.empty((rows_scored, 2), dtype=torch.float32, device=dev)
-    tko = torch.tensor(tk, dtype=torch.int32, device=dev)
-    tvi = torch.tensor(tv, dtype=torch.int32, device=dev)
 
     inline_medium = (medium_sample and head_dim == 128 and n_head <= 32
                      and sparse_count <= 4096)
@@ -7309,15 +7322,18 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
         _tensor_arg(rng, layout_tag=tla.arch.RowMajor),
         n_head, head_dim, tile_rows, max_k_pad, ntiles,
     ]
-    skip_vis = sparse_count if not (return_values or _return_scores) else 0
-    tile_work = [t for t, v in enumerate(tv) if v > skip_vis]
-    n_work = len(tile_work)
-    tile_work_t = _tensor_arg(torch.tensor(tile_work, dtype=torch.int32, device=dev),
-                                  layout_tag=tla.arch.RowMajor)
+    tile_work_t = _tensor_arg(tile_work, layout_tag=tla.arch.RowMajor)
+    score_blocks, select_blocks = 32, 64
+    if medium_sample and tune_window and max_k == 16384:
+        # The 16K scorer and selector partition rows by their launch width.
+        # Oversubscribing a 28-Cube/56-vector PR leaves a short second wave.
+        props = torch.npu.get_device_properties(dev)
+        score_blocks = min(score_blocks, props.cube_core_num)
+        select_blocks = min(select_blocks, props.vector_core_num)
     score_fn = li_scores_medium_sampled if medium_sample else li_scores
     # Rows with at most topk visible keys emit every valid index directly.
     # Start both halves of the sampled score pipeline at the first needed tile.
-    first_tile = (tile_work[0] if tile_work else ntiles) if medium_sample and tune_window else 0
+    first_tile = (first_work if n_work else ntiles) if medium_sample and tune_window else 0
     score_args = ([*sargs, True, first_tile] if medium_sample else
                   [*sargs[:7], tile_work_t, sargs[7], sargs[8], sargs[9], sargs[10],
                    n_work, skip_vis])
@@ -7343,7 +7359,7 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
             # leaves fewer than topk candidates. Estimate a more inclusive cut
             # from the shortest visible row, leaving room for sample variation.
             # The checked dense fallback preserves correctness for outliers.
-            shortest = min(tv) if sparse_mode == 3 else max_k
+            shortest = min_vis if sparse_mode == 3 else max_k
             margin = 1.45 if max_k < 98304 else 1.55
             probability = min(0.25, margin * sparse_count / max(1, shortest))
             cut_slope = (_inv_norm(1.0 - probability) - 1.766) / 3.532
@@ -7423,7 +7439,7 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
     # the next task's key-block loop.
     if not (_drop_single or fused_short):
         score = _artifact(score_cache_key, score_fn, score_args)
-        score(*score_args[:11 if packed_mode else (7 if medium_sample else 8)], block_num=32)
+        score(*score_args[:11 if packed_mode else (7 if medium_sample else 8)], block_num=score_blocks)
     if fused_short:
         short_span = max(128, (max_k + 127) // 128 * 128)
         key_extent = max_k if raw_keys else short_span
@@ -7450,13 +7466,13 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
             sargs[0], sargs[2], sargs[1], sargs[3],
             rows_scored, max_k_pad, topk, _BAND_MAX, _BAND, medium_sample,
             n_head, head_dim, tile_rows, inline_medium,
-            any(v == 0 for v in vis_rows),
+            has_zero,
         ]
         kernel = _artifact(("medium-linear", rows_scored, max_k_pad, topk, medium_sample,
                             q2d.dtype, w2d.dtype, n_head, head_dim, tile_rows, inline_medium,
-                            any(v == 0 for v in vis_rows)),
+                            has_zero),
                            li_select_linear_medium, ym_args)
-        kernel(*ym_args[:12], block_num=64)
+        kernel(*ym_args[:12], block_num=select_blocks)
     elif packed_mode:
         select_args=[*sargs2[:10],*pkargs,*sargs2[10:]]
         packed_sel=_artifact(('sel-pilot-pack',max_k_pad,rows_scored,topk,candidate_cap,write_values),
