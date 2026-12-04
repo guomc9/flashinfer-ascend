@@ -59,3 +59,34 @@ def test_lightning_indexer_contract_and_dispatch(packed):
     assert chosen.kernel_id == expected.kernel_id
     with pytest.raises(ValueError, match="sparse_count"):
         infer(dict(args, sparse_count=0), None)
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("packed,dtype", [(False, "bfloat16"), (True, "float16")])
+def test_lightning_indexer_16k_workspace(packed, dtype):
+    import flashinfer
+    import torch
+    import torch_npu
+
+    n = 16384
+    generator = torch.Generator().manual_seed(281)
+    q, k, w = (torch.randn(shape, generator=generator, dtype=getattr(torch, dtype))
+               for shape in ((n, 32, 128), (n, 1, 128), (n, 32)))
+    # Force exact ties and a zero-weight row beyond the all-visible prefix.
+    w[2304].zero_()
+    k[1::2] = k[::2].clone()
+    inputs = [torch_npu.npu_format_cast((x if packed else x.unsqueeze(0)).npu(), 2)
+              for x in (q, k, w)]
+    torch.npu.synchronize()
+    baseline = torch.npu.memory_allocated()
+    torch.npu.reset_peak_memory_stats()
+    result = flashinfer.lightning_indexer(*inputs, backend="catlass_dsl")
+    torch.npu.synchronize()
+    # Includes the 128 MiB index output. The previous score allocation alone was 1 GiB.
+    assert torch.npu.max_memory_allocated() - baseline < 200_000_000
+    result = result.view(n, 2048)
+    for row in (2048, 2304, 4095, 4096, 8191, 8192, 12287, 12288, n - 1):
+        scores = ((q[row].float() @ k[:row + 1, 0].float().T).relu() *
+                  w[row, :, None].float()).sum(0)
+        expected = scores.argsort(descending=True, stable=True)[:2048].int().sort().values
+        torch.testing.assert_close(result[row].cpu().sort().values, expected, rtol=0, atol=0)
