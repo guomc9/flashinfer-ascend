@@ -1,4 +1,4 @@
-"""Flash Lab 0.2.8 SFA entry with a specialized paged path on Ascend950DT."""
+"""Flash Lab SFA entry for Ascend950DT paged and 16K BSND training paths."""
 
 _INT64_MAX = (1 << 63) - 1
 
@@ -13,6 +13,26 @@ def sparse_flash_attention(
 ):
     """Return attention, softmax max and softmax sum in Flash Lab argument order."""
     import torch
+
+    if (
+        layout_query == layout_kv == "BSND" and return_softmax_lse
+        and attention_mode == 2 and sparse_mode == 3 and sparse_block_size == 1
+        and pre_tokens == next_tokens == _INT64_MAX and sinks is None
+        and block_table is None and actual_seq_lengths_query is None and actual_seq_lengths_kv is None
+        and query.device.type == "npu" and query.shape == (1, 16384, 64, 512)
+        and key.shape == (1, 16384, 1, 512) and isinstance(value, torch.Tensor)
+        and value.shape == key.shape and value.stride() == key.stride()
+        and value.data_ptr() == key.data_ptr() and value.device == key.device and value.dtype == key.dtype
+        and query_rope is not None and query_rope.shape == (1, 16384, 64, 64)
+        and key_rope is not None and key_rope.shape == (1, 16384, 1, 64)
+        and sparse_indices.shape == (1, 16384, 1, 2048) and sparse_indices.dtype == torch.int32
+        and all(t.dtype == torch.bfloat16 for t in (query, key, query_rope, key_rope))
+        and all(t.device == query.device and t.is_contiguous()
+                for t in (query, key, sparse_indices, query_rope, key_rope))
+        and torch.npu.get_device_name(query.device).startswith("Ascend950DT")
+    ):
+        from .sfa64_v3 import run_bsnd_training
+        return run_bsnd_training(query, key, sparse_indices, query_rope, key_rope, scale_value)
 
     if (
         layout_kv == "PA_BSND" and layout_query == "BSND"
