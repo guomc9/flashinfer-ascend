@@ -7323,13 +7323,6 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
         n_head, head_dim, tile_rows, max_k_pad, ntiles,
     ]
     tile_work_t = _tensor_arg(tile_work, layout_tag=tla.arch.RowMajor)
-    score_blocks, select_blocks = 32, 64
-    if medium_sample and tune_window and max_k == 16384:
-        # The 16K scorer and selector partition rows by their launch width.
-        # Oversubscribing a 28-Cube/56-vector PR leaves a short second wave.
-        props = torch.npu.get_device_properties(dev)
-        score_blocks = min(score_blocks, props.cube_core_num)
-        select_blocks = min(select_blocks, props.vector_core_num)
     score_fn = li_scores_medium_sampled if medium_sample else li_scores
     # Rows with at most topk visible keys emit every valid index directly.
     # Start both halves of the sampled score pipeline at the first needed tile.
@@ -7439,7 +7432,7 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
     # the next task's key-block loop.
     if not (_drop_single or fused_short):
         score = _artifact(score_cache_key, score_fn, score_args)
-        score(*score_args[:11 if packed_mode else (7 if medium_sample else 8)], block_num=score_blocks)
+        score(*score_args[:11 if packed_mode else (7 if medium_sample else 8)], block_num=32)
     if fused_short:
         short_span = max(128, (max_k + 127) // 128 * 128)
         key_extent = max_k if raw_keys else short_span
@@ -7472,7 +7465,7 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
                             q2d.dtype, w2d.dtype, n_head, head_dim, tile_rows, inline_medium,
                             has_zero),
                            li_select_linear_medium, ym_args)
-        kernel(*ym_args[:12], block_num=select_blocks)
+        kernel(*ym_args[:12], block_num=64)
     elif packed_mode:
         select_args=[*sargs2[:10],*pkargs,*sargs2[10:]]
         packed_sel=_artifact(('sel-pilot-pack',max_k_pad,rows_scored,topk,candidate_cap,write_values),
