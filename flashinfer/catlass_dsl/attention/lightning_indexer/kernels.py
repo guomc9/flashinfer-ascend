@@ -1633,6 +1633,27 @@ def _li_thr_from_bytes(sc_t, kf_t, prefix_bytes: tla.Constexpr[int] = 4):
 
 
 @tla.kernel
+def li_row_queues(flags: tla.Tensor, band_n: tla.Tensor,
+                  failed: tla.Tensor, active: tla.Tensor, counts: tla.Tensor,
+                  rows: tla.Constexpr[int], need_active: tla.Constexpr[bool]):
+    """One fixed-capacity queue per vector block; no host-visible row counts."""
+    with tla.vector():
+        block = tla.arch.block_idx()
+        nf = tla.Int32(0)
+        na = tla.Int32(0)
+        for row in tla.range(block, rows, tla.arch.block_num()):
+            if flags[row] != 0:
+                failed[block, nf] = row
+                nf = nf + 1
+            elif tla.const_expr(need_active):
+                if band_n[row] > 0:
+                    active[block, na] = row
+                    na = na + 1
+        counts[block, 0] = nf
+        counts[block, 1] = na
+
+
+@tla.kernel
 def li_topk(
     scores: tla.Tensor,     # fp32 [rows, max_k_pad]
     row_vis: tla.Tensor,    # i32 [rows]
@@ -1694,8 +1715,9 @@ def li_topk(
     dirty_t = tla.make_tensor(dirty.ptr, tla.make_layout(tla.make_shape(rows), tla.make_stride(1)))
 
     with tla.vector():
-        for work in tla.range(tla.arch.block_idx(), work_n[0], tla.arch.block_num()):
-            r = work_ids[work]
+        block = tla.arch.block_idx()
+        for work in tla.range(0, work_n[block, 0], 1):
+            r = work_ids[block, work]
             dt = tla.Int32(1)
             if tla.const_expr(check_dirty == 1):
                 dt = dirty_t[r]
@@ -2082,8 +2104,9 @@ def li_exact(
     dirty_t = tla.make_tensor(dirty.ptr, tla.make_layout(tla.make_shape(rows), tla.make_stride(1)))
 
     with tla.vector():
-        for work in tla.range(tla.arch.block_idx(), work_n[0], tla.arch.block_num()):
-            r = work_ids[work]
+        block = tla.arch.block_idx()
+        for work in tla.range(0, work_n[block, 0], 1):
+            r = work_ids[block, work]
             vis = row_vis[r]
             t = thr[r]
             row_t = tla.make_tensor(
@@ -2700,8 +2723,9 @@ def li_refine(
     ov_t = tla.make_tensor(out_val.ptr, tla.make_layout(tla.make_shape(1 << 40), tla.make_stride(1)))
 
     with tla.vector():
-        for wi in tla.range(tla.arch.block_idx(), work_n[0], tla.arch.block_num()):
-            r = work_ids[wi]
+        block = tla.arch.block_idx()
+        for wi in tla.range(0, work_n[block, 1], 1):
+            r = work_ids[block, wi]
             nb = bn_t[r]
             if nb > 0 and flags[r] == 0:
                 sn = sn_t[r]
@@ -6835,8 +6859,9 @@ def li_refine_compact_work(
     ov_t = tla.make_tensor(out_val.ptr, tla.make_layout(tla.make_shape(1 << 40), tla.make_stride(1)))
 
     with tla.vector():
-        for wi in tla.range(tla.arch.block_idx(), work_n[0], tla.arch.block_num()):
-            r = work_ids[wi]
+        block = tla.arch.block_idx()
+        for wi in tla.range(0, work_n[block, 1], 1):
+            r = work_ids[block, wi]
             nb = bn_t[r]
             if nb > 0 and flags[r] == 0:
                 sn = sn_t[r]
@@ -7076,7 +7101,7 @@ def _prepare(query, key, weights, qlens, klens, layout, sparse_mode, rows, max_k
 
 def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_key=None,
         layout=0, sparse_count=2048, sparse_mode=3, return_values=False,
-        _return_scores=False, _drop_single=False):
+        _return_scores=False, _drop_single=False, _out_indices=None):
     """Bench entry. ``_return_scores`` is a debug hook for tools/li_diag.py."""
     dev = query.device
     n_head = query.shape[-2]
@@ -7338,8 +7363,7 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
         ]
         drop = _artifact(("drop-minimum", sparse_count), li_drop_unique_min, drop_args)
         drop(*drop_args[:3], block_num=1)
-        if status.cpu().item() == 1:
-            return selected.reshape(1, 1, 1, sparse_count), None
+
 
     topk = sparse_count
     write_values = return_values or _return_scores
@@ -7358,8 +7382,13 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
             selector_seg = min(4096, ((pack_stride+255)//256)*256)
         else:
             selector_seg = min(16384, ((pack_stride+255)//256)*256)
-    out_idx = (torch.empty((rows_scored, topk), dtype=torch.int32, device=dev)
-               if full_indices is None else full_indices[empty_prefix:])
+    if full_indices is not None:
+        out_idx = full_indices[empty_prefix:]
+    elif (_out_indices is not None and valid_rows is None and _out_indices.is_contiguous()
+          and _out_indices.numel() == rows_scored * topk):
+        out_idx = _out_indices.view(rows_scored, topk)
+    else:
+        out_idx = torch.empty((rows_scored, topk), dtype=torch.int32, device=dev)
     out_val = torch.empty((rows_scored, topk), dtype=torch.float32, device=dev)
     thr = torch.empty(rows_scored, dtype=torch.float32, device=dev)
     blen = torch.empty(rows_scored, dtype=torch.int32, device=dev)
@@ -7438,101 +7467,96 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
                        li_sel, sargs2)
         k2(*sargs2[:10], block_num=64)
 
-    # Lossless fallback: explicit host dispatch on the device flag tensor.
-    global last_flags, last_band
-    last_flags = flags
-    last_band = band_n
-    flags_cpu = flags.cpu()
-    failed_ids = torch.where(flags_cpu != 0)[0].to(torch.int32)
-    if failed_ids.numel():
-        count = failed_ids.numel()
-        work_ids = torch.empty(rows_scored, dtype=torch.int32)
-        work_ids[:count] = failed_ids
-        fallback_work = [
-            _tensor_arg(work_ids.to(dev), layout_tag=tla.arch.RowMajor),
-            _tensor_arg(torch.tensor([count], dtype=torch.int32, device=dev),
-                            layout_tag=tla.arch.RowMajor),
-        ]
-        targs = [
-            _tensor_arg(scores, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(row_vis, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(rng, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(out_idx, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(out_val, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(thr, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(dirty, layout_tag=tla.arch.RowMajor),
-            *fallback_work, max_k_pad, topk, rows_scored, 0.0, 0,
-        ]
-        kf1 = _artifact(("t", max_k_pad, topk, rows_scored), li_topk, targs)
-        kf1(*targs[:9], block_num=min(64, count))
-
-        fallback_weights = w2d.float() if native_weights else w2d
-        eargs = [
-            _tensor_arg(q2d, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(fallback_weights, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(k2d, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(scores, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(row_vis, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(thr, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(tko, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(blen, layout_tag=tla.arch.RowMajor),
-            _tensor_arg(dirty, layout_tag=tla.arch.RowMajor),
-            *fallback_work, n_head, head_dim, tile_rows, max_k_pad, rows_scored, _BAND_MAX, _BAND,
-        ]
-        kfe = _artifact(("e", q2d.dtype, n_head, head_dim, tile_rows, max_k_pad, rows_scored),
-                        li_exact, eargs)
-        kfe(*eargs[:11], block_num=min(64, count))
-        final_targs = [*targs[:-2], _BAND, 1]
-        kff = _artifact(("t-final", max_k_pad, topk, rows_scored), li_topk, final_targs)
-        kff(*final_targs[:9], block_num=min(64, count))
+    # Queues and their consumers use identical block counts on the caller's stream.
     pair_refine = fused_short and n_head <= 32
+    need_active = not (fuse_refine or inline_medium or pair_refine)
+    blocks = min(64, rows_scored)
+    # Separate cache lines for scalar writes by different vector blocks.
+    stride = ((rows_scored + blocks - 1) // blocks + 15) // 16 * 16
+    failed = torch.empty((blocks, stride), dtype=torch.int32, device=dev)
+    active = torch.empty_like(failed) if need_active else failed
+    counts = torch.empty((blocks, 16), dtype=torch.int32, device=dev)
+    queue_args = [_tensor_arg(t, layout_tag=tla.arch.RowMajor)
+                  for t in (flags, band_n, failed, active, counts)]
+    queue = _artifact(("row-queues", rows_scored, blocks, need_active), li_row_queues,
+                      [*queue_args, rows_scored, need_active])
+    queue(*queue_args, block_num=blocks)
+    fallback_work = [queue_args[2], queue_args[4]]
+    global last_flags, last_band
+    last_flags, last_band = flags, band_n
+    targs = [
+        _tensor_arg(scores, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(row_vis, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(rng, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(out_idx, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(out_val, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(thr, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(dirty, layout_tag=tla.arch.RowMajor),
+        *fallback_work, max_k_pad, topk, rows_scored, 0.0, 0,
+    ]
+    kf1 = _artifact(("t", max_k_pad, topk, rows_scored), li_topk, targs)
+    kf1(*targs[:9], block_num=blocks)
+
+    fallback_weights = w2d.float() if native_weights else w2d
+    eargs = [
+        _tensor_arg(q2d, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(fallback_weights, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(k2d, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(scores, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(row_vis, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(thr, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(tko, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(blen, layout_tag=tla.arch.RowMajor),
+        _tensor_arg(dirty, layout_tag=tla.arch.RowMajor),
+        *fallback_work, n_head, head_dim, tile_rows, max_k_pad, rows_scored, _BAND_MAX, _BAND,
+    ]
+    kfe = _artifact(("e", q2d.dtype, n_head, head_dim, tile_rows, max_k_pad, rows_scored),
+                    li_exact, eargs)
+    kfe(*eargs[:11], block_num=blocks)
+    final_targs = [*targs[:-2], _BAND, 1]
+    kff = _artifact(("t-final", max_k_pad, topk, rows_scored), li_topk, final_targs)
+    kff(*final_targs[:9], block_num=blocks)
     if not (fuse_refine or inline_medium):
         if pair_refine:
-            if failed_ids.numel() < rows_scored:
-                rargs = [
-                    _tensor_arg(q2d, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(w2d, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(k2d, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(band_i, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(band_n, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(strict_n, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(tko, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(out_idx, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(out_val, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(flags, layout_tag=tla.arch.RowMajor),
-                    n_head, head_dim, tile_rows, rows_scored, topk, _BAND_MAX, write_values,
-                ]
-                kr = _artifact(("ref-pair", q2d.dtype, k2d.dtype, w2d.dtype, n_head, head_dim, tile_rows, rows_scored, topk,
-                                 _BAND_MAX, write_values), li_refine_short_pair, rargs)
-                kr(*rargs[:10], block_num=64)
+            rargs = [
+                _tensor_arg(q2d, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(w2d, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(k2d, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(band_i, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(band_n, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(strict_n, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(tko, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(out_idx, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(out_val, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(flags, layout_tag=tla.arch.RowMajor),
+                n_head, head_dim, tile_rows, rows_scored, topk, _BAND_MAX, write_values,
+            ]
+            kr = _artifact(("ref-pair", q2d.dtype, k2d.dtype, w2d.dtype, n_head, head_dim, tile_rows, rows_scored, topk,
+                             _BAND_MAX, write_values), li_refine_short_pair, rargs)
+            kr(*rargs[:10], block_num=64)
         else:
-            band_cpu = band_n.cpu()
-            active_ids = torch.nonzero((band_cpu > 0) & (flags_cpu == 0)).flatten().to(torch.int32)
-            n_active = int(active_ids.numel())
-            if n_active:
-                work_ids_dev = active_ids.to(dev)
-                work_n_dev = torch.tensor([n_active], dtype=torch.int32, device=dev)
-                rargs = [
-                    _tensor_arg(q2d, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(w2d, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(k2d, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(band_i, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(band_n, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(strict_n, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(tko, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(out_idx, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(out_val, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(flags, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(work_ids_dev, layout_tag=tla.arch.RowMajor),
-                    _tensor_arg(work_n_dev, layout_tag=tla.arch.RowMajor),
-                    n_head, head_dim, tile_rows, rows_scored, topk, _BAND_MAX, write_values,
-                ]
-                ref_impl=li_refine_compact_work if packed_mode else li_refine
-                kr = _artifact(("ref-work",packed_mode, q2d.dtype, k2d.dtype, w2d.dtype, n_head, head_dim, tile_rows, rows_scored, topk,
-                                 _BAND_MAX, write_values), ref_impl, rargs)
-                kr(*rargs[:12], block_num=min(64, n_active))
-    torch.npu.synchronize()
+            rargs = [
+                _tensor_arg(q2d, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(w2d, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(k2d, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(band_i, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(band_n, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(strict_n, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(tko, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(out_idx, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(out_val, layout_tag=tla.arch.RowMajor),
+                _tensor_arg(flags, layout_tag=tla.arch.RowMajor),
+                queue_args[3],
+                queue_args[4],
+                n_head, head_dim, tile_rows, rows_scored, topk, _BAND_MAX, write_values,
+            ]
+            ref_impl=li_refine_compact_work if packed_mode else li_refine
+            kr = _artifact(("ref-work",packed_mode, q2d.dtype, k2d.dtype, w2d.dtype, n_head, head_dim, tile_rows, rows_scored, topk,
+                             _BAND_MAX, write_values), ref_impl, rargs)
+            kr(*rargs[:12], block_num=blocks)
 
+    if _drop_single:
+        out_idx[:1] = torch.where(status == 1, selected, out_idx[:1])
     if full_indices is not None:
         out_idx = full_indices
     if layout == 0:
