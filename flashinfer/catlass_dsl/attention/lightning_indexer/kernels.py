@@ -7003,9 +7003,9 @@ def _inv_norm(q):
            (((((b[0]*r+b[1])*r+b[2])*r+b[3])*r+b[4])*r+1.0)
 
 
-def _tensor_arg(tensor, **kwargs):
+def _tensor_arg(tensor, *, layout_tag):
     # Retain the PyTorch owner for queued submission and allocator stream tracking.
-    return (from_dlpack(tensor, **kwargs), tensor)
+    return tensor, layout_tag
 
 
 def _artifact(key, fn, args):
@@ -7014,15 +7014,15 @@ def _artifact(key, fn, args):
     if launch is None:
         token = _li_compiling.set(True)
         try:
-            compiled = tla.compile(fn, *(arg[0] if isinstance(arg, tuple) else arg for arg in args),
+            compiled = tla.compile(fn, *(from_dlpack(arg[0], layout_tag=arg[1]) if isinstance(arg, tuple) else arg for arg in args),
                                    options="--npu-arch 3510")
         finally:
             _li_compiling.reset(token)
         prepared = PreparedLaunch(compiled)
 
         def launch(*buffers, block_num):
-            views, owners = zip(*buffers)
-            prepared(views, owners, block_num=block_num)
+            owners = tuple(tensor for tensor, _ in buffers)
+            prepared(owners, owners, block_num=block_num)
 
         _CACHE[key] = launch
     return launch
@@ -7297,7 +7297,7 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
     # numerical and scheduling policy.
     tune_window = (layout in (0, 1) and sparse_mode == 3 and not return_values
                    and not _return_scores and not _drop_single and full_indices is None
-                   and qlens == [16384] and query.shape[1 if layout == 0 else 0] == 16384
+                   and (qlens == [16384] or (qlens == [8192] and max_k == 32768)) and query.shape[1 if layout == 0 else 0] == qlens[0]
                    and n_head == 32 and head_dim == 128 and sparse_count == 2048
                    and query.dtype in (torch.float16, torch.bfloat16)
                    and 16384 <= max_k <= 131072)
@@ -7388,6 +7388,12 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
 
     topk = sparse_count
     write_values = return_values or _return_scores
+    native_short = (not write_values and topk <= 64 and topk % 32 == 0
+                    and max_k <= 4096)
+    fused_short = (native_short and short_tile_ok and max_k <= 3072)
+    if not (_drop_single or fused_short):
+        score = _artifact(score_cache_key, score_fn, score_args)
+        score(*score_args[:11 if packed_mode else (7 if medium_sample else 8)], block_num=32)
     selector_seg = max(512, min(_SEG, 1 << max(1, min(max_k, _SEG) - 1).bit_length()))
     selector_seg = max(selector_seg, 1 << max(1, topk - 1).bit_length())
     selector_seg = min(selector_seg, 8192)
@@ -7432,19 +7438,8 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
         n_head, head_dim, tile_rows, max_k_pad, rows_scored, topk,
         candidate_cap, _BAND_MAX, _BAND, selector_seg, 3, write_values,
     ]
-    native_short = (not write_values and topk <= 64 and topk % 32 == 0
-                    and max_k <= 4096)
-    fused_short = (native_short and short_tile_ok and max_k <= 3072)
     fuse_refine = (fused_short and tile_rows == 16 and n_head == 16
                    and head_dim == 128 and topk == 64)
-    # Experimental single-kernel score+topk path (`li_scores_sel`). It is
-    # correct but 4.7% slower than li_scores+li_sel on the q1k-k64k grid case
-    # because the row selection still runs serially after each task; keeping it
-    # here documents the fusion route until the AIV collect is interleaved into
-    # the next task's key-block loop.
-    if not (_drop_single or fused_short):
-        score = _artifact(score_cache_key, score_fn, score_args)
-        score(*score_args[:11 if packed_mode else (7 if medium_sample else 8)], block_num=32)
     if fused_short:
         short_span = max(128, (max_k + 127) // 128 * 128)
         key_extent = max_k if raw_keys else short_span
