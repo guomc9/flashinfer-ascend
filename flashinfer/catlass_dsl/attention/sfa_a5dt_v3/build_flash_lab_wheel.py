@@ -10,7 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 SOURCE_SHA256 = "3a69496572615d8f0fa21c086d9b69f92e3a399ddb2b406fc0e17c2cd5cdf5f3"
 DIST = "flash_lab_dsl-0.2.8.dist-info/"
-TAG = "1sfav3pr24"
+TAG = "2sfa16kpr24"
 TARGET = "flash_lab_dsl/operators/_sparse_forward/_a5dt_v3/"
 
 
