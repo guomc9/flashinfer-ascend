@@ -7112,9 +7112,18 @@ def _row_metadata(device, stream, layout, sparse_mode, rows, tile_rows, qlens, k
             min(tile_vis, default=0), 0 in vis_rows)
 
 
+def _tile_buffer(workspace, name, rows, cols, device):
+    if workspace is None:
+        return torch.empty((rows, cols), dtype=torch.float32, device=device)
+    if name not in workspace:
+        workspace[name] = torch.empty((rows, cols), dtype=torch.float32, device=device)
+    # The first tile needing this buffer is the largest; the tail can be shorter.
+    return workspace[name][:rows]
+
+
 def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_key=None,
         layout=0, sparse_count=2048, sparse_mode=3, return_values=False,
-        _return_scores=False, _drop_single=False, _out_indices=None):
+        _return_scores=False, _drop_single=False, _out_indices=None, _tile_workspace=None):
     """Bench entry. ``_return_scores`` is a debug hook for tools/li_diag.py."""
     dev = query.device
     n_head = query.shape[-2]
@@ -7240,13 +7249,16 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
         q = query if layout == 0 else query.unsqueeze(0)
         k = key if layout == 0 else key.unsqueeze(0)
         w = weights if layout == 0 else weights.unsqueeze(0)
+        # Scratch is local to this invocation. All tile launches share the caller's
+        # stream, so the next tile can overwrite it after the previous consumers.
+        workspace = {}
         parts = []
         for start in range(0, rows, 8192):
             stop = min(start + 8192, rows)
             # Local row i sees (max_k - rows + stop) - (stop - start) + i + 1 keys.
             indices, _ = run(q[:, start:stop], k, w[:, start:stop],
                              [stop - start], [max_k - rows + stop], 0,
-                             sparse_count, sparse_mode, False)
+                             sparse_count, sparse_mode, False, _tile_workspace=workspace)
             parts.append(indices)
         indices = torch.cat(parts, dim=1)
         return (indices if layout == 0 else indices.squeeze(0)), None
@@ -7307,7 +7319,7 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
 
     kpad = 16384
     max_k_pad = max(kpad, (max_k + kpad - 1) // kpad * kpad)
-    scores = torch.empty((rows_scored, max_k_pad), dtype=torch.float32, device=dev)
+    scores = _tile_buffer(_tile_workspace, "scores", rows_scored, max_k_pad, dev)
     rng = torch.empty((rows_scored, 2), dtype=torch.float32, device=dev)
 
     inline_medium = (medium_sample and head_dim == 128 and n_head <= 32
@@ -7337,7 +7349,7 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
         pack_width = 32 if max_k_pad <= 49152 else 16
         pack_stride = (max_k_pad // 128 - 8) * pack_width + 1024
         cuts=torch.empty((rows_scored,),dtype=torch.float32,device=dev)
-        pkv=torch.empty((rows_scored+2,pack_stride),dtype=torch.float32,device=dev)
+        pkv = _tile_buffer(_tile_workspace, "packed_values", rows_scored + 2, pack_stride, dev)
         pki=torch.empty((1,),dtype=torch.int32,device=dev)
         overflow=torch.empty((rows_scored,),dtype=torch.int32,device=dev)
         def as_arg(tensor):
