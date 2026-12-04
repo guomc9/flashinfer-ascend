@@ -4,7 +4,7 @@ import pytest
 
 
 @pytest.mark.parametrize("dtype,packed", [("float16", False), ("bfloat16", True)])
-def test_lightning_indexer_topk(dtype, packed):
+def test_lightning_indexer_topk(dtype, packed, monkeypatch):
     import torch
     import torch_npu
     import flashinfer
@@ -18,7 +18,14 @@ def test_lightning_indexer_topk(dtype, packed):
                        for x in (q, k, w))
         result = flashinfer.lightning_indexer(*inputs, backend="catlass_dsl")
         supplied = torch_npu.npu_format_cast(torch.full_like(result, -2), 2)
-        returned = flashinfer.lightning_indexer(*inputs, out=supplied, backend="catlass_dsl")
+        def unexpected_host_wait(*args, **kwargs):
+            pytest.fail("LightningIndexer attempted a host readback or device synchronization")
+
+        # Use the warmed path to exclude one-time JIT initialization.
+        with monkeypatch.context() as m:
+            m.setattr(torch.Tensor, "cpu", unexpected_host_wait)
+            m.setattr(torch.npu, "synchronize", unexpected_host_wait)
+            returned = flashinfer.lightning_indexer(*inputs, out=supplied, backend="catlass_dsl")
         assert returned is supplied
         snapshot = (result.clone(), supplied.clone())
     torch.npu.current_stream().wait_stream(stream)
