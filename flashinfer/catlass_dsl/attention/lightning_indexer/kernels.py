@@ -2449,6 +2449,10 @@ def li_sel(
                     _li_thr_from_bytes(sc_t, kf_t, 3)
                 kth_lower = kf_t[0]
                 kth_upper = kf_t[64]
+            if tla.const_expr(paired):
+                radius=mag*0.0000611+1e-12
+                kth_lower=kth_lower-radius
+                kth_upper=kth_upper+radius
                 ncl = sc_t[9]
                 with tla.vec.func(mode="simd"):
                     lane = tla.arange(0, dtype=i32)
@@ -6523,7 +6527,7 @@ def li_sel_packed(
                 mag=hi_v
                 if -lo_v>mag:
                     mag=-lo_v
-                # The lane tag can move the encoded FP32 by up to 127 ULP.
+                # Include the full score interval represented by the low index bits.
                 pack_cut=thr0-0.00002*mag-1e-12
                 if overflow[r] > pack_width:
                     _packed_li_collect_simd(seg_t,row_t,cand_v_t,cand_i_t,base_t,sc_t,vis,thr0,SEG,capc,tla.Int32(0))
@@ -6596,6 +6600,10 @@ def li_sel_packed(
                     _li_thr_from_bytes(sc_t, kf_t, 3)
                 kth_lower = kf_t[0]
                 kth_upper = kf_t[64]
+            if tla.const_expr(paired):
+                radius=mag*0.0000611+1e-12
+                kth_lower=kth_lower-radius
+                kth_upper=kth_upper+radius
                 ncl = sc_t[9]
                 decode_flag=tla.Int32(0)
                 if overflow[r]<=pack_width and dense_repair==0:
@@ -6614,7 +6622,7 @@ def li_sel_packed(
                         i = tla.tile_view(cand_i_t, tla.make_shape(64),
                                           tla.make_coord(group)).load()
                         packed_i=i
-                        mapped=tla.add(tla.shift_left(tla.shift_right(tla.sub(packed_i,pack_prefix),pack_shift),7),tla.bitwise_and(x.bitcast(tla.Int32),tla.full(127,tla.Int32)))
+                        mapped=tla.add(tla.shift_left(tla.div(tla.sub(packed_i,pack_prefix),tla.full(pack_width,i32)),7),tla.bitwise_and(x.bitcast(tla.Int32),tla.full(127,tla.Int32)))
                         is_encoded=tla.bitwise_and(tla.cmp(tla.full(decode_flag,i32),zero,"gt"),tla.cmp(packed_i,1024,"ge"))
                         i=tla.where(is_encoded,mapped,packed_i)
                         valid = tla.cmp(tla.add(lane, group * 64), live, "lt")
@@ -7255,7 +7263,7 @@ def stream_li_select_linear_medium(slab,scores,row_vis,ranges,indices,flags,band
             # instead of the whole padded row (max_k_pad can be 4x
             # larger than vis for small sequences), which cuts the
             # selector's HBM read volume.
-            CHUNK = 1024
+            CHUNK = 8192
             chunks = (vis + CHUNK - 1) // CHUNK
             for ch in tla.range(0, chunks, 1):
                 tla.copy(
@@ -7410,7 +7418,7 @@ def stream_li_select_linear_medium(slab,scores,row_vis,ranges,indices,flags,band
         tla.pipe_barrier(tla.pipes.ALL)
     tla.pipe_barrier(tla.pipes.ALL)
 @tla.jit
-def stream_li_topk(slab,scores,row_vis,row_range,out_idx,thr,dirty,r,max_k_pad: tla.Constexpr[int], topk: tla.Constexpr[int], rows: tla.Constexpr[int], range_pad: tla.Constexpr[float], check_dirty: tla.Constexpr[int]) -> None:
+def stream_li_topk(slab,scores,row_vis,row_range,out_idx,thr,dirty,r,max_k_pad: tla.Constexpr[int], topk: tla.Constexpr[int], rows: tla.Constexpr[int], range_pad: tla.Constexpr[float], check_dirty: tla.Constexpr[int], one_row: tla.Constexpr[bool] = False) -> None:
 
     """Exact per-row TopK (topk largest visible scores, ties by ascending index).
 
@@ -7464,7 +7472,7 @@ def stream_li_topk(slab,scores,row_vis,row_range,out_idx,thr,dirty,r,max_k_pad: 
         lo_v = row_range[r, 0] - range_pad
         hi_v = row_range[r, 1] + range_pad
         row_t = tla.make_tensor(
-            scores.ptr + (r % 256).to(tla.Int64) * tla.Int64(max_k_pad),
+            scores.ptr + (tla.arch.block_idx() if one_row else tla.arch.block_idx()*8+r%8).to(tla.Int64) * tla.Int64(max_k_pad),
             tla.make_layout(tla.make_shape(max_k_pad), tla.make_stride(1)),
         )
         with tla.vec.func(mode="simd"):
@@ -7628,7 +7636,7 @@ def stream_li_topk(slab,scores,row_vis,row_range,out_idx,thr,dirty,r,max_k_pad: 
         )
         tla.pipe_barrier(tla.pipes.ALL)
 @tla.jit
-def stream_li_exact(slab,q,w,key,scores,row_vis,thr,tko,blen,dirty,r,n_head: tla.Constexpr[int], head_dim: tla.Constexpr[int], tile_rows: tla.Constexpr[int], max_k_pad: tla.Constexpr[int], rows: tla.Constexpr[int], band_max: tla.Constexpr[int], delta: tla.Constexpr[float]) -> None:
+def stream_li_exact(slab,q,w,key,scores,row_vis,thr,tko,blen,dirty,r,n_head: tla.Constexpr[int], head_dim: tla.Constexpr[int], tile_rows: tla.Constexpr[int], max_k_pad: tla.Constexpr[int], rows: tla.Constexpr[int], band_max: tla.Constexpr[int], delta: tla.Constexpr[float], one_row: tla.Constexpr[bool] = False) -> None:
 
     SEG = band_max  # one scan window per band capacity keeps every match refinable
     SIMT = 256
@@ -7670,7 +7678,7 @@ def stream_li_exact(slab,q,w,key,scores,row_vis,thr,tko,blen,dirty,r,n_head: tla
     vis = row_vis[r]
     t = thr[r]
     row_t = tla.make_tensor(
-        scores.ptr + (r % 256).to(tla.Int64) * tla.Int64(max_k_pad),
+        scores.ptr + (tla.arch.block_idx() if one_row else tla.arch.block_idx()*8+r%8).to(tla.Int64) * tla.Int64(max_k_pad),
         tla.make_layout(tla.make_shape(max_k_pad), tla.make_stride(1)),
     )
     with tla.vec.func(mode="simt", thread_block_dim=SIMT):
@@ -7687,7 +7695,7 @@ def stream_li_exact(slab,q,w,key,scores,row_vis,thr,tko,blen,dirty,r,n_head: tla
                 if tw < 64:
                     vw = tla.Float32(0.0)
                     if tw < n_head:
-                        vw = wf[r * n_head + tw]
+                        vw = wf[r * n_head + tw].to(tla.Float32)
                     wv_t[tw] = vw
             tla.pipe_barrier(tla.pipes.ALL)
             with tla.vec.func(mode="simt", thread_block_dim=SIMT):
@@ -8146,14 +8154,14 @@ def li_ring16(
             for rsub in tla.range(0, rows_per_aiv, 1):
                 ring_row = task * tile_rows + sub_id * rows_per_aiv + rsub
                 stream_li_select_linear_medium(slab,scores,rv,row_range,out,flags,flags,bn,sn,q,w,k,tile_koff,ring_row,
-                    16384,16384,2048,1024,_BAND,True,32,128,8,True,False)
+                    ntiles*8,16384,2048,1024,_BAND,sample_range,32,128,8,True,False)
                 tla.pipe_barrier(tla.pipes.ALL)
                 if flags[ring_row] != 0:
-                    stream_li_topk(slab,scores,rv,row_range,out,thr,dirty,ring_row,16384,2048,16384,0.0,0)
+                    stream_li_topk(slab,scores,rv,row_range,out,thr,dirty,ring_row,16384,2048,ntiles*8,0.0,0)
                     tla.pipe_barrier(tla.pipes.ALL)
-                    stream_li_exact(slab,q,wf,k,scores,rv,thr,tile_koff,blen,dirty,ring_row,32,128,8,16384,16384,1024,_BAND)
+                    stream_li_exact(slab,q,wf,k,scores,rv,thr,tile_koff,blen,dirty,ring_row,32,128,8,16384,ntiles*8,1024,_BAND)
                     tla.pipe_barrier(tla.pipes.ALL)
-                    stream_li_topk(slab,scores,rv,row_range,out,thr,dirty,ring_row,16384,2048,16384,_BAND,1)
+                    stream_li_topk(slab,scores,rv,row_range,out,thr,dirty,ring_row,16384,2048,ntiles*8,_BAND,1)
                     tla.pipe_barrier(tla.pipes.ALL)
             tla.pipe_barrier(tla.pipes.ALL)
             for last_slot in (0, 1):
@@ -8222,7 +8230,7 @@ def _li_ring_refine_row(slab,
     if nb > 0 and flags[r] == 0:
         sn = sn_t[r]
         kbase = tko_t[r // tile_rows]
-        band_input = band_i.ptr + (r%256).to(tla.Int64) * tla.Int64(band_max)
+        band_input = band_i.ptr + (tla.arch.block_idx() * 8 + r % 8).to(tla.Int64) * tla.Int64(band_max)
         if nb <= 64:
             first_chunk = tla.make_tensor(
                 band_input, tla.make_layout(tla.make_shape(64), tla.make_stride(1)))
@@ -8266,13 +8274,17 @@ def li_ring_select_packed(slab,r,
     segn: tla.Constexpr[int],
     phase: tla.Constexpr[int] = 3,
     write_values: tla.Constexpr[bool] = True,
+    compact_only: tla.Constexpr[bool] = False,
 ) -> None:
     radix_start_t=tla.make_tensor(tla.recast_ptr(slab + 0,dtype=tla.Int32),tla.make_layout(tla.make_shape(64),tla.make_stride(1)))
     # The first eight key blocks retain their 1024 uncompressed pilot scores.
-    pack_width = 32 if max_k_pad <= 49152 else 16
-    pack_prefix = 1024 - 8 * pack_width
-    pack_stride = (max_k_pad // 128) * pack_width + pack_prefix
-    pack_shift = 5 if max_k_pad <= 49152 else 4
+    pack_width = 32 if max_k_pad <= 49152 or (compact_only and max_k_pad <= 262144) else 16
+    paired = compact_only and max_k_pad >= 524288
+    pack_width = 32 if paired else pack_width
+    block_keys = 1024 if paired else 128
+    pack_prefix = 1024 - (1024 // block_keys) * pack_width
+    pack_stride = (max_k_pad // block_keys) * pack_width + pack_prefix
+    pack_shift = 5 if pack_width == 32 else 4
     SEG = segn
     SHORT_SCAN = topk <= 256 and SEG <= 4096
     HIST_SEG = min(SEG, 4096) if max_k_pad == 16384 and topk >= 512 else SEG
@@ -8324,14 +8336,14 @@ def li_ring_select_packed(slab,r,
     hi_v = rr_t[r, 1] + delta
     span = hi_v - lo_v
     row_t = tla.make_tensor(
-        scores.ptr + (r%256).to(tla.Int64) * tla.Int64(max_k_pad),
+        scores.ptr + (tla.arch.block_idx() * 8 + r % 8).to(tla.Int64) * tla.Int64(max_k_pad),
         tla.make_layout(tla.make_shape(max_k_pad), tla.make_stride(1)),
     )
     gm_oi = tla.make_tensor(out_idx.ptr + r * topk,
                             tla.make_layout(tla.make_shape(topk), tla.make_stride(1)))
     gm_ov = tla.make_tensor(out_val.ptr,
                             tla.make_layout(tla.make_shape(topk), tla.make_stride(1)))
-    gm_bi = tla.make_tensor(band_i.ptr + (r%256).to(tla.Int64) * tla.Int64(band_max),
+    gm_bi = tla.make_tensor(band_i.ptr + (tla.arch.block_idx() * 8 + r % 8).to(tla.Int64) * tla.Int64(band_max),
                             tla.make_layout(tla.make_shape(band_max), tla.make_stride(1)))
     if vis <= topk:
         with tla.vec.func(mode="simd"):
@@ -8378,14 +8390,14 @@ def li_ring_select_packed(slab,r,
                     fl_t[r] = 3
             tla.pipe_barrier(tla.pipes.ALL)
         thr0=cuts[r]
-        pack_row=tla.make_tensor(packed_values.ptr+(r%256).to(tla.Int64)*tla.Int64(pack_stride),
+        pack_row=tla.make_tensor(packed_values.ptr+(tla.arch.block_idx() * 8 + r % 8).to(tla.Int64)*tla.Int64(pack_stride),
                                  tla.make_layout(tla.make_shape(pack_stride),tla.make_stride(1)))
-        plen=((vis+127)//128)*pack_width+pack_prefix
+        plen=((vis+block_keys-1)//block_keys)*pack_width+pack_prefix
         mag=hi_v
         if -lo_v>mag:
             mag=-lo_v
-        # The lane tag can move the encoded FP32 by up to 127 ULP.
-        pack_cut=thr0-0.00002*mag-1e-12
+        # Include the full score interval represented by the low index bits.
+        pack_cut=thr0-(0.00014 if paired else 0.00002)*mag-1e-12
         if overflow[r] > pack_width:
             _packed_li_collect_simd(seg_t,row_t,cand_v_t,cand_i_t,base_t,sc_t,vis,thr0,SEG,capc,tla.Int32(0))
         else:
@@ -8402,153 +8414,162 @@ def li_ring_select_packed(slab,r,
                     packed_tail=cand_i_t[tail_pos]
                     if packed_tail>=1024:
                         tail_bits=cand_v_t[tail_pos].bitcast(tla.Int32)
-                        tail_key=((packed_tail-pack_prefix)//pack_width)*128+(tail_bits & 127)
+                        tail_key=((packed_tail-pack_prefix)//pack_width)*block_keys+(tail_bits & (block_keys-1))
                         if tail_key>=vis:
                             cand_v_t[tail_pos]=float("-inf")
             tla.pipe_barrier(tla.pipes.ALL)
         dense_repair=tla.Int32(0)
-        if sc_t[20]<topk:
+        if not compact_only and sc_t[20]<topk:
             thr0=thr0-(hi_v-lo_v)*0.04
             _packed_li_collect_simd(seg_t,row_t,cand_v_t,cand_i_t,base_t,sc_t,vis,thr0,SEG,capc,tla.Int32(0))
             dense_repair=tla.Int32(1)
-        nc = sc_t[20]
-        with tla.vec.func(mode="simt", thread_block_dim=SIMT):
-            tf = tla.arch.thread_idx()[0]
-            if tf == 0:
-                if nc > capc:
-                    fl_t[r] = 1
-                if nc < topk:
+        if compact_only and sc_t[20]<topk:
+            with tla.vec.func(mode="simt", thread_block_dim=64):
+                if tla.arch.thread_idx()[0] == 0:
                     fl_t[r] = 4
-                sc_t[9] = nc
-                if sc_t[9] > capc:
-                    sc_t[9] = capc
-                sc_t[8] = sc_t[9]
-                sc_t[1] = topk
-        tla.pipe_barrier(tla.pipes.ALL)
-        if tla.const_expr(phase >= 3):
-            with tla.vec.func(mode="simd"):
-                rf=tla.full(thr0,tla.Float32)
-                rb=rf.bitcast(tla.Int32)
-                rk=tla.where(tla.cmp(rf,tla.full(0.0,tla.Float32),"lt"),tla.bitwise_xor(rb,tla.full(-1,tla.Int32)),tla.bitwise_or(rb,tla.full(-2147483648,tla.Int32)))
-                window_start=tla.sub(tla.bitwise_and(tla.shift_right(rk,16),tla.full(65535,tla.Int32)),1)
-                tla.tile_view(radix_start_t,tla.make_shape(64),tla.make_coord(0)).store(window_start)
-            tla.pipe_barrier(tla.pipes.ALL)
-            with tla.vec.func(mode="simt",thread_block_dim=64):
-                if tla.arch.thread_idx()[0]==0:
-                    sc_t[21]=radix_start_t[0]
-            tla.pipe_barrier(tla.pipes.ALL)
-            _packed_li_radix_byte(cand_v_t,cand_v_t,row_t,hist16_t,hist32_t,sh_t,sh2_t,sc_t,vis,-1,capc,False,SHORT_SCAN)
-            if sc_t[0] > 0 and sc_t[0] < 255:
-                with tla.vec.func(mode="simt",thread_block_dim=64):
-                    if tla.arch.thread_idx()[0]==0:
-                        key16=sc_t[21]+sc_t[0]
-                        sc_t[4]=key16//256
-                        sc_t[5]=key16%256
-                tla.pipe_barrier(tla.pipes.ALL)
-            else:
-                with tla.vec.func(mode="simt",thread_block_dim=64):
-                    if tla.arch.thread_idx()[0]==0:
-                        sc_t[1]=topk
-                        sc_t[8]=sc_t[9]
-                tla.pipe_barrier(tla.pipes.ALL)
-                for lv in tla.range_constexpr(0,2,1):
-                    _packed_li_radix_byte(cand_v_t,cand_v_t,row_t,hist16_t,hist32_t,sh_t,sh2_t,sc_t,vis,lv,capc,False,SHORT_SCAN)
-            _packed_li_radix_byte(cand_v_t,cand_v_t,row_t,hist16_t,hist32_t,sh_t,sh2_t,sc_t,vis,2,capc,False,SHORT_SCAN)
-            _li_thr_from_bytes(sc_t, kf_t, 3)
-        kth_lower = kf_t[0]
-        kth_upper = kf_t[64]
-        ncl = sc_t[9]
-        decode_flag=tla.Int32(0)
-        if overflow[r]<=pack_width and dense_repair==0:
-            decode_flag=tla.Int32(1)
-        with tla.vec.func(mode="simd"):
-            lane = tla.arange(0, dtype=i32)
-            zero = tla.full(0, i32)
-            one = tla.full(1, i32)
-            live = tla.full(ncl, i32)
-            m_all = tla.create_mask(pattern=tla.mask.ALL, dtype=f32)
-            strict_base = tla.full(0, i32)
-            band_base = tla.full(0, i32)
-            for group in tla.range(0, (ncl + 63) // 64, 1):
-                x = tla.tile_view(cand_v_t, tla.make_shape(64),
-                                  tla.make_coord(group)).load()
-                i = tla.tile_view(cand_i_t, tla.make_shape(64),
-                                  tla.make_coord(group)).load()
-                packed_i=i
-                mapped=tla.add(tla.shift_left(tla.shift_right(tla.sub(packed_i,pack_prefix),pack_shift),7),tla.bitwise_and(x.bitcast(tla.Int32),tla.full(127,tla.Int32)))
-                is_encoded=tla.bitwise_and(tla.cmp(tla.full(decode_flag,i32),zero,"gt"),tla.cmp(packed_i,1024,"ge"))
-                i=tla.where(is_encoded,mapped,packed_i)
-                valid = tla.cmp(tla.add(lane, group * 64), live, "lt")
-                # Every original score shares its high 25 interval_bits with the stored score.
-                # Radix examines only the high 24 interval_bits, so the kth interval is unchanged.
-                interval_bits = x.bitcast(tla.Int32)
-                endpoint_a = tla.bitwise_and(interval_bits,tla.full(-128,tla.Int32)).bitcast(tla.Float32)
-                endpoint_b = tla.bitwise_or(interval_bits,tla.full(127,tla.Int32)).bitcast(tla.Float32)
-                least = tla.min(endpoint_a,endpoint_b)
-                most = tla.max(endpoint_a,endpoint_b)
-                definitely_above = tla.sub(least,kth_upper)
-                possibly_above = tla.sub(most,kth_lower)
-                strict = tla.bitwise_and(valid,tla.cmp(definitely_above,delta,"gt"))
-                band = tla.bitwise_and(valid,tla.bitwise_and(tla.cmp(definitely_above,delta,"le"),
-                                                            tla.cmp(possibly_above,-delta,"ge")))
-                strict_count = tla.full(
-                    tla.add(zero, one, mask=strict).reduce(tla.ReductionOp.ADD, mask=m_all), i32)
-                band_count = tla.full(
-                    tla.add(zero, one, mask=band).reduce(tla.ReductionOp.ADD, mask=m_all), i32)
-                strict_pos = tla.add(strict_base, lane)
-                band_pos = tla.add(band_base, lane)
-                keep_strict = tla.bitwise_and(tla.cmp(lane, strict_count, "lt"),
-                                              tla.cmp(strict_pos, topk, "lt"))
-                keep_band = tla.bitwise_and(tla.cmp(lane, band_count, "lt"),
-                                            tla.cmp(band_pos, band_max, "lt"))
-                if tla.const_expr(write_values):
-                    tla.scatter(stage_v_t, tla.squeeze(x, strict),
-                                strict_pos.bitcast(tla.UInt32), mask=keep_strict)
-                tla.scatter(stage_i_t, tla.squeeze(i, strict),
-                            strict_pos.bitcast(tla.UInt32), mask=keep_strict)
-                tla.scatter(bandi_t, tla.squeeze(i, band),
-                            band_pos.bitcast(tla.UInt32), mask=keep_band)
-                strict_base = tla.add(strict_base, strict_count)
-                band_base = tla.add(band_base, band_count)
-            tla.tile_view(cnt_t, tla.make_shape(64), tla.make_coord(0)).store(strict_base)
-            tla.tile_view(cnt_t, tla.make_shape(64), tla.make_coord(1)).store(band_base)
-        tla.pipe_barrier(tla.pipes.ALL)
-        with tla.vec.func(mode="simt", thread_block_dim=SIMT):
-            if tla.arch.thread_idx()[0] == 0:
-                nstrict = cnt_t[0]
-                nband = cnt_t[64]
-                sn_t[r] = nstrict
-                bn_t[r] = nband
-                thr_t[r] = kth_lower
-                if kth_lower - thr0 <= delta:
-                    fl_t[r] = 5
-                if nband > band_max:
-                    fl_t[r] = 2
-                if nstrict + nband < topk:
-                    fl_t[r] = 4
-        tla.pipe_barrier(tla.pipes.ALL)
-        inline_band = False
-        if tla.const_expr(not write_values):
-            inline_band = cnt_t[0] + cnt_t[64] == topk and fl_t[r] == 0
-        if inline_band:
-            # The full band fits exactly. Its order cannot change the
-            # TopK set and there is no requested score to recompute.
-            with tla.vec.func(mode="simt", thread_block_dim=SIMT):
-                lead = tla.arch.thread_idx()[0]
-                nstrict_emit = cnt_t[0]
-                nband_emit = cnt_t[64]
-                for out_item in tla.range(lead, nband_emit, SIMT):
-                    stage_i_t[nstrict_emit + out_item] = bandi_t[out_item]
-                if lead == 0:
-                    bn_t[r] = 0
             tla.pipe_barrier(tla.pipes.ALL)
         else:
-            band_len=cnt_t[64]
-            remaining=topk-cnt_t[0]
-            if band_len<=64:
-                tla.copy(tla.tile_view(gm_bi,tla.make_shape(64),tla.make_coord(0)),tla.tile_view(bandi_t,tla.make_shape(64),tla.make_coord(0)))
+            nc = sc_t[20]
+            with tla.vec.func(mode="simt", thread_block_dim=SIMT):
+                tf = tla.arch.thread_idx()[0]
+                if tf == 0:
+                    if nc > capc:
+                        fl_t[r] = 1
+                    if nc < topk:
+                        fl_t[r] = 4
+                    sc_t[9] = nc
+                    if sc_t[9] > capc:
+                        sc_t[9] = capc
+                    sc_t[8] = sc_t[9]
+                    sc_t[1] = topk
+            tla.pipe_barrier(tla.pipes.ALL)
+            if tla.const_expr(phase >= 3):
+                with tla.vec.func(mode="simd"):
+                    rf=tla.full(thr0,tla.Float32)
+                    rb=rf.bitcast(tla.Int32)
+                    rk=tla.where(tla.cmp(rf,tla.full(0.0,tla.Float32),"lt"),tla.bitwise_xor(rb,tla.full(-1,tla.Int32)),tla.bitwise_or(rb,tla.full(-2147483648,tla.Int32)))
+                    window_start=tla.sub(tla.bitwise_and(tla.shift_right(rk,16),tla.full(65535,tla.Int32)),1)
+                    tla.tile_view(radix_start_t,tla.make_shape(64),tla.make_coord(0)).store(window_start)
+                tla.pipe_barrier(tla.pipes.ALL)
+                with tla.vec.func(mode="simt",thread_block_dim=64):
+                    if tla.arch.thread_idx()[0]==0:
+                        sc_t[21]=radix_start_t[0]
+                tla.pipe_barrier(tla.pipes.ALL)
+                _packed_li_radix_byte(cand_v_t,cand_v_t,row_t,hist16_t,hist32_t,sh_t,sh2_t,sc_t,vis,-1,capc,False,SHORT_SCAN)
+                if sc_t[0] > 0 and sc_t[0] < 255:
+                    with tla.vec.func(mode="simt",thread_block_dim=64):
+                        if tla.arch.thread_idx()[0]==0:
+                            key16=sc_t[21]+sc_t[0]
+                            sc_t[4]=key16//256
+                            sc_t[5]=key16%256
+                    tla.pipe_barrier(tla.pipes.ALL)
+                else:
+                    with tla.vec.func(mode="simt",thread_block_dim=64):
+                        if tla.arch.thread_idx()[0]==0:
+                            sc_t[1]=topk
+                            sc_t[8]=sc_t[9]
+                    tla.pipe_barrier(tla.pipes.ALL)
+                    for lv in tla.range_constexpr(0,2,1):
+                        _packed_li_radix_byte(cand_v_t,cand_v_t,row_t,hist16_t,hist32_t,sh_t,sh2_t,sc_t,vis,lv,capc,False,SHORT_SCAN)
+                _packed_li_radix_byte(cand_v_t,cand_v_t,row_t,hist16_t,hist32_t,sh_t,sh2_t,sc_t,vis,2,capc,False,SHORT_SCAN)
+                _li_thr_from_bytes(sc_t, kf_t, 3)
+            kth_lower = kf_t[0]
+            kth_upper = kf_t[64]
+            if tla.const_expr(paired):
+                radius=mag*0.000123+1e-12
+                kth_lower=kth_lower-radius
+                kth_upper=kth_upper+radius
+            ncl = sc_t[9]
+            decode_flag=tla.Int32(0)
+            if overflow[r]<=pack_width and dense_repair==0:
+                decode_flag=tla.Int32(1)
+            with tla.vec.func(mode="simd"):
+                lane = tla.arange(0, dtype=i32)
+                zero = tla.full(0, i32)
+                one = tla.full(1, i32)
+                live = tla.full(ncl, i32)
+                m_all = tla.create_mask(pattern=tla.mask.ALL, dtype=f32)
+                strict_base = tla.full(0, i32)
+                band_base = tla.full(0, i32)
+                for group in tla.range(0, (ncl + 63) // 64, 1):
+                    x = tla.tile_view(cand_v_t, tla.make_shape(64),
+                                      tla.make_coord(group)).load()
+                    i = tla.tile_view(cand_i_t, tla.make_shape(64),
+                                      tla.make_coord(group)).load()
+                    packed_i=i
+                    mapped=tla.add(tla.shift_left(tla.shift_right(tla.sub(packed_i,pack_prefix),pack_shift),10 if paired else 7),tla.bitwise_and(x.bitcast(tla.Int32),tla.full(block_keys-1,tla.Int32)))
+                    is_encoded=tla.bitwise_and(tla.cmp(tla.full(decode_flag,i32),zero,"gt"),tla.cmp(packed_i,1024,"ge"))
+                    i=tla.where(is_encoded,mapped,packed_i)
+                    valid = tla.cmp(tla.add(lane, group * 64), live, "lt")
+                    # Decode both endpoints before testing membership in the refinement band.
+                    interval_bits = x.bitcast(tla.Int32)
+                    endpoint_a = tla.bitwise_and(interval_bits,tla.full(-block_keys,tla.Int32)).bitcast(tla.Float32)
+                    endpoint_b = tla.bitwise_or(interval_bits,tla.full(block_keys-1,tla.Int32)).bitcast(tla.Float32)
+                    least = tla.min(endpoint_a,endpoint_b)
+                    most = tla.max(endpoint_a,endpoint_b)
+                    definitely_above = tla.sub(least,kth_upper)
+                    possibly_above = tla.sub(most,kth_lower)
+                    strict = tla.bitwise_and(valid,tla.cmp(definitely_above,delta,"gt"))
+                    band = tla.bitwise_and(valid,tla.bitwise_and(tla.cmp(definitely_above,delta,"le"),
+                                                                tla.cmp(possibly_above,-delta,"ge")))
+                    strict_count = tla.full(
+                        tla.add(zero, one, mask=strict).reduce(tla.ReductionOp.ADD, mask=m_all), i32)
+                    band_count = tla.full(
+                        tla.add(zero, one, mask=band).reduce(tla.ReductionOp.ADD, mask=m_all), i32)
+                    strict_pos = tla.add(strict_base, lane)
+                    band_pos = tla.add(band_base, lane)
+                    keep_strict = tla.bitwise_and(tla.cmp(lane, strict_count, "lt"),
+                                                  tla.cmp(strict_pos, topk, "lt"))
+                    keep_band = tla.bitwise_and(tla.cmp(lane, band_count, "lt"),
+                                                tla.cmp(band_pos, band_max, "lt"))
+                    if tla.const_expr(write_values):
+                        tla.scatter(stage_v_t, tla.squeeze(x, strict),
+                                    strict_pos.bitcast(tla.UInt32), mask=keep_strict)
+                    tla.scatter(stage_i_t, tla.squeeze(i, strict),
+                                strict_pos.bitcast(tla.UInt32), mask=keep_strict)
+                    tla.scatter(bandi_t, tla.squeeze(i, band),
+                                band_pos.bitcast(tla.UInt32), mask=keep_band)
+                    strict_base = tla.add(strict_base, strict_count)
+                    band_base = tla.add(band_base, band_count)
+                tla.tile_view(cnt_t, tla.make_shape(64), tla.make_coord(0)).store(strict_base)
+                tla.tile_view(cnt_t, tla.make_shape(64), tla.make_coord(1)).store(band_base)
+            tla.pipe_barrier(tla.pipes.ALL)
+            with tla.vec.func(mode="simt", thread_block_dim=SIMT):
+                if tla.arch.thread_idx()[0] == 0:
+                    nstrict = cnt_t[0]
+                    nband = cnt_t[64]
+                    sn_t[r] = nstrict
+                    bn_t[r] = nband
+                    thr_t[r] = kth_lower
+                    if kth_lower - thr0 <= delta:
+                        fl_t[r] = 5
+                    if nband > band_max:
+                        fl_t[r] = 2
+                    if nstrict + nband < topk:
+                        fl_t[r] = 4
+            tla.pipe_barrier(tla.pipes.ALL)
+            inline_band = False
+            if tla.const_expr(not write_values):
+                inline_band = cnt_t[0] + cnt_t[64] == topk and fl_t[r] == 0
+            if inline_band:
+                # The full band fits exactly. Its order cannot change the
+                # TopK set and there is no requested score to recompute.
+                with tla.vec.func(mode="simt", thread_block_dim=SIMT):
+                    lead = tla.arch.thread_idx()[0]
+                    nstrict_emit = cnt_t[0]
+                    nband_emit = cnt_t[64]
+                    for out_item in tla.range(lead, nband_emit, SIMT):
+                        stage_i_t[nstrict_emit + out_item] = bandi_t[out_item]
+                    if lead == 0:
+                        bn_t[r] = 0
+                tla.pipe_barrier(tla.pipes.ALL)
             else:
-                tla.copy(gm_bi, bandi_t)
+                band_len=cnt_t[64]
+                remaining=topk-cnt_t[0]
+                if band_len<=64:
+                    tla.copy(tla.tile_view(gm_bi,tla.make_shape(64),tla.make_coord(0)),tla.tile_view(bandi_t,tla.make_shape(64),tla.make_coord(0)))
+                else:
+                    tla.copy(gm_bi, bandi_t)
     tla.copy(gm_oi, tla.tile_view(stage_i_t, tla.make_shape(topk), tla.make_coord(0)))
     if tla.const_expr(write_values):
         tla.copy(gm_ov, tla.tile_view(stage_v_t, tla.make_shape(topk), tla.make_coord(0)))
@@ -8573,12 +8594,20 @@ def li_ring_packed(
     tile_rows: tla.Constexpr[int],
     max_k_pad: tla.Constexpr[int],
     ntiles: tla.Constexpr[int],
+    schedule: tla.Tensor,
+    last_key_block: tla.Tensor,
+    partial_block: tla.Constexpr[int],
     CUT_SLOPE: tla.Constexpr[float] = 0.015625,
+    compact_only: tla.Constexpr[bool] = False,
+    replay: tla.Constexpr[bool] = False,
 ) -> None:
     # The first eight key blocks retain their 1024 uncompressed pilot scores.
-    pack_width = 32 if max_k_pad <= 49152 else 16
-    pack_prefix = 1024 - 8 * pack_width
-    pack_stride = (max_k_pad // 128) * pack_width + pack_prefix
+    pack_width = 32 if max_k_pad <= 49152 or (compact_only and max_k_pad <= 262144) else 16
+    paired = compact_only and max_k_pad >= 524288
+    pack_width = 32 if paired else pack_width
+    block_keys = 1024 if paired else 128
+    pack_prefix = 1024 - (1024 // block_keys) * pack_width
+    pack_stride = (max_k_pad // block_keys) * pack_width + pack_prefix
     slab=tla.allocate(54400,tla.Float32,tla.AddressSpace.ub,256)
     dtype = q.ptr.dtype
     tile_m = tile_rows * n_head
@@ -8617,6 +8646,8 @@ def li_ring_packed(
     pip = (tla.recast_ptr(slab + 34816,dtype=tla.Int32), tla.recast_ptr(slab + 34944,dtype=tla.Int32))
     ov_t = tla.make_tensor(tla.recast_ptr(slab + 35072,dtype=tla.Int32),tla.make_layout(tla.make_shape(rows_per_aiv*64),tla.make_stride(1)))
     cut_t = tla.make_tensor(tla.recast_ptr(slab + 35328,dtype=tla.Float32),tla.make_layout(tla.make_shape(rows_per_aiv*64),tla.make_stride(1)))
+    joined=tla.make_tensor(tla.recast_ptr(slab+35840,dtype=tla.Float32),pack_layout)
+    first_count=tla.make_tensor(tla.recast_ptr(slab+36096,dtype=tla.Int32),tla.make_layout(tla.make_shape(256),tla.make_stride(1)))
     m_l1q = tla.mutex(resource="li_l1q", id=0)
     m_l1k = (
         tla.mutex(resource="li_l1k0", id=1),
@@ -8658,7 +8689,10 @@ def li_ring_packed(
     )
 
     with tla.cube():
-        for task in tla.range(tla.arch.block_idx(), ntiles, tla.arch.block_num()):
+        limit = schedule[ntiles*8] if replay else ntiles
+        for slot_index in tla.range(tla.arch.block_idx(), limit, tla.arch.block_num()):
+            row_id = schedule[slot_index] if replay else slot_index*8
+            task = row_id//8
             vis = tile_vis[task]
             koff = tile_koff[task]
             gm_q = tla.make_tensor(
@@ -8697,7 +8731,16 @@ def li_ring_packed(
                     )
                     l1_k_t = tla.make_tensor_like(l1_k[slot], gm_k, tla.arch.nZ)
                     m_l1k[slot].lock(pipe=tla.pipes.MTE2)
-                    tla.copy(l1_k_t, gm_k)
+                    if tla.const_expr(partial_block >= 0):
+                        if kb == partial_block:
+                            tail = tla.make_tensor(last_key_block.ptr, tla.make_layout(
+                                tla.make_shape(head_dim, kblock), tla.make_stride(1, head_dim),
+                                layoutTag=tla.arch.ColumnMajor))
+                            tla.copy(l1_k_t, tail)
+                        else:
+                            tla.copy(l1_k_t, gm_k)
+                    else:
+                        tla.copy(l1_k_t, gm_k)
                     m_l1k[slot].unlock(pipe=tla.pipes.MTE2)
 
                     l0_k_t = tla.make_tensor_like(l0_k[slot], l1_k_t, tla.arch.nZ)
@@ -8737,7 +8780,10 @@ def li_ring_packed(
             tla.cross_core_set_flag(free[prime], tla.pipes.VECTOR, aiv_id=0)
             tla.cross_core_set_flag(free[prime], tla.pipes.VECTOR, aiv_id=1)
 
-        for task in tla.range(tla.arch.block_idx(), ntiles, tla.arch.block_num()):
+        limit = schedule[ntiles*8] if replay else ntiles
+        for slot_index in tla.range(tla.arch.block_idx(), limit, tla.arch.block_num()):
+            row_id = schedule[slot_index] if replay else slot_index*8
+            task = row_id//8
             vis = tile_vis[task]
             gm_w = tla.make_tensor(
                 w.ptr + task * tile_m,
@@ -8799,7 +8845,8 @@ def li_ring_packed(
                     with tla.vec.func(mode="simt",thread_block_dim=64):
                         pr=tla.arch.thread_idx()[0]
                         if pr<rows_per_aiv:
-                            cuts[task*tile_rows+sub_id*rows_per_aiv+pr]=cut_t[pr*64]
+                            if not replay:
+                                cuts[task*tile_rows+sub_id*rows_per_aiv+pr]=cut_t[pr*64]
                     tla.pipe_barrier(tla.pipes.ALL)
                 for slot in (0, 1):
                     kb = pair * 2 + slot
@@ -8895,17 +8942,38 @@ def li_ring_packed(
                             one_i = tla.full(1,tla.Int32)
                             n0 = tla.full(tla.add(zero_i,one_i,mask=keep0).reduce(tla.ReductionOp.ADD,mask=mask64),tla.Int32)
                             n1 = tla.full(tla.add(zero_i,one_i,mask=keep1).reduce(tla.ReductionOp.ADD,mask=mask64),tla.Int32)
-                            ovreg = tla.max(ovreg,tla.add(n0,n1))
-                            bits0 = tla.bitwise_or(tla.bitwise_and(acc0.bitcast(tla.Int32),tla.full(-128,tla.Int32)),lanes)
-                            bits1 = tla.bitwise_or(tla.bitwise_and(acc1.bitcast(tla.Int32),tla.full(-128,tla.Int32)),tla.add(lanes,64))
-                            v0 = tla.where(tla.cmp(lanes,n0,"lt"),tla.squeeze(bits0.bitcast(tla.Float32),keep0),tla.full(float("-inf"),tla.Float32))
-                            v1 = tla.squeeze(bits1.bitcast(tla.Float32),keep1)
-                            lo = tla.sub(tla.full(pack_width,tla.Int32),tla.min(n1,tla.full(pack_width,tla.Int32)))
-                            row_dst = tla.tile_view(packed_vt,tla.make_shape(1,pack_width),tla.make_coord(r,0))
-                            row_dst.store(v0,mask=tla.cmp(lanes,lo,"lt"))
-                            hi_mask = tla.bitwise_and(tla.cmp(lanes,n1,"lt"),tla.cmp(lanes,pack_width,"lt"))
-                            dest = tla.sub(tla.full(pack_width-1,tla.Int32),lanes)
-                            tla.scatter(row_dst,v1,dest.bitcast(tla.UInt32),mask=hi_mask)
+                            if tla.const_expr(paired):
+                                row_dst=tla.tile_view(joined,tla.make_shape(1,pack_width),tla.make_coord(r,0))
+                                cnt=tla.tile_view(first_count,tla.make_shape(64),tla.make_coord(r))
+                                prev=zero_i
+                                if (pair*2+slot)%8==0:
+                                    row_dst.store(tla.full(float("-inf"),tla.Float32),mask=tla.cmp(lanes,tla.full(pack_width,tla.Int32),"lt"))
+                                else:
+                                    prev=cnt.load()
+                                if pair*2+slot<nkb:
+                                    cnt.store(tla.add(prev,tla.add(n0,n1)))
+                                    ovreg=tla.max(ovreg,tla.add(prev,tla.add(n0,n1)))
+                                    idx0=tla.add(lanes,(kb%8)*128)
+                                    bits0=tla.bitwise_or(tla.bitwise_and(acc0.bitcast(tla.Int32),tla.full(-1024,tla.Int32)),idx0)
+                                    bits1=tla.bitwise_or(tla.bitwise_and(acc1.bitcast(tla.Int32),tla.full(-1024,tla.Int32)),tla.add(idx0,64))
+                                    pos=tla.add(lanes,prev)
+                                    m0=tla.bitwise_and(tla.cmp(lanes,n0,"lt"),tla.cmp(pos,tla.full(pack_width,tla.Int32),"lt"))
+                                    tla.scatter(row_dst,tla.squeeze(bits0.bitcast(tla.Float32),keep0),pos.bitcast(tla.UInt32),mask=m0)
+                                    pos=tla.add(pos,n0)
+                                    m1=tla.bitwise_and(tla.cmp(lanes,n1,"lt"),tla.cmp(pos,tla.full(pack_width,tla.Int32),"lt"))
+                                    tla.scatter(row_dst,tla.squeeze(bits1.bitcast(tla.Float32),keep1),pos.bitcast(tla.UInt32),mask=m1)
+                            else:
+                                ovreg = tla.max(ovreg,tla.add(n0,n1))
+                                bits0 = tla.bitwise_or(tla.bitwise_and(acc0.bitcast(tla.Int32),tla.full(-128,tla.Int32)),lanes)
+                                bits1 = tla.bitwise_or(tla.bitwise_and(acc1.bitcast(tla.Int32),tla.full(-128,tla.Int32)),tla.add(lanes,64))
+                                v0 = tla.where(tla.cmp(lanes,n0,"lt"),tla.squeeze(bits0.bitcast(tla.Float32),keep0),tla.full(float("-inf"),tla.Float32))
+                                v1 = tla.squeeze(bits1.bitcast(tla.Float32),keep1)
+                                lo = tla.sub(tla.full(pack_width,tla.Int32),tla.min(n1,tla.full(pack_width,tla.Int32)))
+                                row_dst = tla.tile_view(packed_vt,tla.make_shape(1,pack_width),tla.make_coord(r,0))
+                                row_dst.store(v0,mask=tla.cmp(lanes,lo,"lt"))
+                                hi_mask = tla.bitwise_and(tla.cmp(lanes,n1,"lt"),tla.cmp(lanes,pack_width,"lt"))
+                                dest = tla.sub(tla.full(pack_width-1,tla.Int32),lanes)
+                                tla.scatter(row_dst,v1,dest.bitcast(tla.UInt32),mask=hi_mask)
                             tla.tile_view(ov_t,tla.make_shape(64),tla.make_coord(r)).store(ovreg)
                             bmin = tla.min(acc0, acc1, mask=mask64)
                             bmax = tla.max(acc0, acc1, mask=mask64)
@@ -8927,7 +8995,7 @@ def li_ring_packed(
                         tla.cross_core_set_flag(free[slot], tla.pipes.VECTOR, aiv_id=1)
                     gm_score = tla.make_tensor(
                         scores.ptr
-                        + ((task%32) * tile_rows + sub_id * rows_per_aiv).to(tla.Int64) * tla.Int64(max_k_pad)
+                        + (tla.arch.block_idx() * tile_rows + sub_id * rows_per_aiv).to(tla.Int64) * tla.Int64(max_k_pad)
                         + kb * kblock,
                         tla.make_layout(
                             tla.make_shape(rows_per_aiv, kblock),
@@ -8936,15 +9004,28 @@ def li_ring_packed(
                         ),
                     )
                     m_score[slot].lock(pipe=tla.pipes.MTE3)
-                    tla.copy(gm_score, score_view)
-                    row_start=((task%32)*tile_rows+sub_id*rows_per_aiv).to(tla.Int64)*tla.Int64(pack_stride)
-                    if pair<4:
-                        sample_dst=tla.make_layout(tla.make_shape(rows_per_aiv,128),tla.make_stride(pack_stride,1),layoutTag=tla.arch.RowMajor)
-                        tla.copy(tla.make_tensor(packed_values.ptr+row_start+kb.to(tla.Int64)*tla.Int64(128),sample_dst),score_view)
+                    if tla.const_expr(replay):
+                        if row_id%8//4==sub_id:
+                            base=tla.arch.block_idx().to(tla.Int64)*tla.Int64(max_k_pad)+(kb*kblock).to(tla.Int64)
+                            dest=tla.make_tensor(scores.ptr+base,tla.make_layout(tla.make_shape(1,128),tla.make_stride(128,1),layoutTag=tla.arch.RowMajor))
+                            tla.copy(dest,tla.tile_view(score_view,tla.make_shape(1,128),tla.make_coord(row_id%4,0)))
                     else:
-                        pack_off=row_start+tla.Int64(pack_prefix)+kb.to(tla.Int64)*tla.Int64(pack_width)
-                        pl=tla.make_layout(tla.make_shape(rows_per_aiv,pack_width),tla.make_stride(pack_stride,1),layoutTag=tla.arch.RowMajor)
-                        tla.copy(tla.make_tensor(packed_values.ptr+pack_off,pl),packed_vt)
+                        if tla.const_expr(not compact_only):
+                            tla.copy(gm_score, score_view)
+                        row_start=(tla.arch.block_idx()*tile_rows+sub_id*rows_per_aiv).to(tla.Int64)*tla.Int64(pack_stride)
+                        if pair<4:
+                            sample_dst=tla.make_layout(tla.make_shape(rows_per_aiv,128),tla.make_stride(pack_stride,1),layoutTag=tla.arch.RowMajor)
+                            tla.copy(tla.make_tensor(packed_values.ptr+row_start+kb.to(tla.Int64)*tla.Int64(128),sample_dst),score_view)
+                        elif tla.const_expr(paired):
+                            if tla.const_expr(slot==1):
+                                pack_off=row_start+tla.Int64(pack_prefix)+(pair//4).to(tla.Int64)*tla.Int64(pack_width)
+                                pl=tla.make_layout(tla.make_shape(rows_per_aiv,pack_width),tla.make_stride(pack_stride,1),layoutTag=tla.arch.RowMajor)
+                                tla.copy(tla.make_tensor(packed_values.ptr+pack_off,pl),joined)
+                            tla.pipe_barrier(tla.pipes.ALL)
+                        else:
+                            pack_off=row_start+tla.Int64(pack_prefix)+kb.to(tla.Int64)*tla.Int64(pack_width)
+                            pl=tla.make_layout(tla.make_shape(rows_per_aiv,pack_width),tla.make_stride(pack_stride,1),layoutTag=tla.arch.RowMajor)
+                            tla.copy(tla.make_tensor(packed_values.ptr+pack_off,pl),packed_vt)
                     m_score[slot].unlock(pipe=tla.pipes.MTE3)
             m_w.unlock(pipe=tla.pipes.VECTOR)
             with tla.vec.func(mode="simd"):
@@ -8968,27 +9049,73 @@ def li_ring_packed(
                 if tm == 0:
                     for rm2 in tla.range_constexpr(0, rows_per_aiv, 1):
                         rr2 = task * tile_rows + sub_id * rows_per_aiv + rm2
-                        overflow[rr2] = ov_t[rm2*64]
-                        row_range[rr2, 0] = mm_t[rm2 * 128]
-                        row_range[rr2, 1] = mm_t[rm2 * 128 + 64]
+                        if not replay:
+                            overflow[rr2] = ov_t[rm2*64]
+                        if not replay:
+                            row_range[rr2, 0] = mm_t[rm2 * 128]
+                        if not replay:
+                            row_range[rr2, 1] = mm_t[rm2 * 128 + 64]
             tla.pipe_barrier(tla.pipes.ALL)
             for lane_row in tla.range(0,rows_per_aiv,1):
                 rr=task*tile_rows+sub_id*rows_per_aiv+lane_row
-                li_ring_select_packed(slab,rr,scores,rv,row_range,out,packed_indices,bi,bn,sn,thr,flags,cuts,packed_values,packed_indices,overflow,32,128,8,max_k_pad,ntiles*8,2048,16384 if max_k_pad>131072 else 8192,1024,_BAND,4096,3,False)
-                tla.pipe_barrier(tla.pipes.ALL)
-                if flags[rr]!=0:
-                    stream_li_topk(slab,scores,rv,row_range,out,thr,dirty,rr,max_k_pad,2048,ntiles*8,0.0,0)
+                if tla.const_expr(replay):
+                    if rr==row_id:
+                        stream_li_topk(slab,scores,rv,row_range,out,thr,dirty,rr,max_k_pad,2048,ntiles*8,0.0,0,True)
+                        tla.pipe_barrier(tla.pipes.ALL)
+                        stream_li_exact(slab,q,w,k,scores,rv,thr,tile_koff,blen,dirty,rr,32,128,8,max_k_pad,ntiles*8,1024,_BAND,True)
+                        tla.pipe_barrier(tla.pipes.ALL)
+                        stream_li_topk(slab,scores,rv,row_range,out,thr,dirty,rr,max_k_pad,2048,ntiles*8,_BAND,1,True)
+                        tla.pipe_barrier(tla.pipes.ALL)
+                else:
+                    if compact_only and overflow[rr] > pack_width:
+                        with tla.vec.func(mode="simt", thread_block_dim=64):
+                            if tla.arch.thread_idx()[0] == 0:
+                                flags[rr] = 1
+                        tla.pipe_barrier(tla.pipes.ALL)
+                    else:
+                        li_ring_select_packed(slab,rr,scores,rv,row_range,out,packed_indices,bi,bn,sn,thr,flags,cuts,packed_values,packed_indices,overflow,32,128,8,max_k_pad,ntiles*8,2048,16384 if max_k_pad>131072 else 8192,1024,_BAND,4096,3,False,compact_only)
                     tla.pipe_barrier(tla.pipes.ALL)
-                    stream_li_exact(slab,q,w,k,scores,rv,thr,tile_koff,blen,dirty,rr,32,128,8,max_k_pad,ntiles*8,1024,_BAND)
+                    if not compact_only and flags[rr]!=0:
+                        stream_li_topk(slab,scores,rv,row_range,out,thr,dirty,rr,max_k_pad,2048,ntiles*8,0.0,0)
+                        tla.pipe_barrier(tla.pipes.ALL)
+                        stream_li_exact(slab,q,w,k,scores,rv,thr,tile_koff,blen,dirty,rr,32,128,8,max_k_pad,ntiles*8,1024,_BAND)
+                        tla.pipe_barrier(tla.pipes.ALL)
+                        stream_li_topk(slab,scores,rv,row_range,out,thr,dirty,rr,max_k_pad,2048,ntiles*8,_BAND,1)
+                    elif flags[rr]==0 and bn[rr]>0:
+                        _li_ring_refine_row(slab,q,w,k,bi,bn,sn,tile_koff,out,packed_indices,flags,rr,32,128,8,ntiles*8,2048,1024,False)
                     tla.pipe_barrier(tla.pipes.ALL)
-                    stream_li_topk(slab,scores,rv,row_range,out,thr,dirty,rr,max_k_pad,2048,ntiles*8,_BAND,1)
-                elif bn[rr]>0:
-                    _li_ring_refine_row(slab,q,w,k,bi,bn,sn,tile_koff,out,packed_indices,flags,rr,32,128,8,ntiles*8,2048,1024,False)
-                tla.pipe_barrier(tla.pipes.ALL)
             for last_slot in (0,1):
                 tla.cross_core_set_flag(free[last_slot],tla.pipes.VECTOR,aiv_id=0)
                 tla.cross_core_set_flag(free[last_slot],tla.pipes.VECTOR,aiv_id=1)
         tla.pipe_barrier(tla.pipes.ALL)
+
+def _write_partial_query_tile(query, key, weights, output):
+    """Select exact indices for the last one to seven queries of a causal segment."""
+    rows, heads, dim = query.shape
+    topk = output.shape[-1]
+    query = query.float().reshape(-1, dim)
+    weights = weights.float().unsqueeze(-1)
+    row_ends = torch.arange(len(key) - rows + 1, len(key) + 1, device=key.device)
+    values = indices = None
+    for start in range(0, len(key), 8192):
+        key_block = key[start:start + 8192].float()
+        count = len(key_block)
+        dots = (query @ key_block.T).view(rows, heads, count)
+        scores = (dots.relu_() * weights).sum(1)
+        ids = torch.arange(start, start + count, device=key.device, dtype=torch.int32)
+        scores.masked_fill_(ids.unsqueeze(0) >= row_ends.unsqueeze(1), float("-inf"))
+        ids = ids.expand(rows, -1)
+        if values is not None:
+            scores = torch.cat((values, scores), dim=1)
+            ids = torch.cat((indices, ids), dim=1)
+        # Earlier blocks precede later ones, preserving ascending key indices on ties.
+        order = scores.argsort(dim=1, descending=True, stable=True)[:, :topk]
+        values = scores.gather(1, order)
+        indices = ids.gather(1, order)
+    output.fill_(-1)
+    if indices is not None:
+        output[:, :indices.shape[1]].copy_(indices.masked_fill(values == float("-inf"), -1))
+
 
 def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_key=None,
         layout=0, sparse_count=2048, sparse_mode=3, return_values=False,
@@ -9005,6 +9132,51 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
             and 1024 <= key.shape[1] <= 2176
             and 0 < sparse_count <= 64 and sparse_count % 32 == 0):
         tile_rows = 16
+    # Split independent causal segments before any padding or score allocation.
+    # Tile t ending at row e sees exactly the key prefix K-Q+e.
+    if (_out_indices is not None and _out_indices.is_contiguous() and
+            layout in (0, 1) and n_head == 32 and head_dim == 128 and
+            sparse_count == 2048 and sparse_mode == 3 and
+            not (return_values or _return_scores or _drop_single) and _tile_workspace is None):
+        qflat = query.reshape(-1, n_head, head_dim)
+        wflat = weights.reshape(-1, n_head)
+        kflat = key.reshape(-1, 1, head_dim)
+        dest = _out_indices.view(-1, 1, sparse_count)
+        qends = actual_seq_lengths_query if layout else (len(qflat),)
+        kends = actual_seq_lengths_key if layout else (len(kflat),)
+        if (len(qflat)==65536 and len(kflat)==131072) or len(qends) > 1 or len(qflat) % 8 or len(qflat) > len(kflat) or (
+                len(kflat) > 16384 and len(kflat) - len(qflat) < sparse_count):
+            q0 = k0 = 0
+            for qe, ke in zip(qends, kends):
+                qlen, klen = qe - q0, ke - k0
+                start = max(0, qlen - klen)
+                if start:
+                    dest[q0:q0 + start].fill_(-1)
+                while start < qlen:
+                    end = qlen
+                    if qlen == klen == 65536:
+                        end = min(start + 16384, qlen)
+                    elif qlen == 65536 and klen == 131072:
+                        end = min(start + 32768, qlen)
+                    if klen - qlen + start < sparse_count and klen > 16384:
+                        end = min(end, qlen - klen + 16384)
+                    length = end - start
+                    if length > 8 and length % 8:
+                        end -= length % 8
+                        length = end - start
+                    pad = (-length) % 8
+                    qpart = qflat[q0 + start:q0 + end]
+                    wpart = wflat[q0 + start:q0 + end]
+                    output = dest[q0 + start:q0 + end]
+                    visible = klen - qlen + end
+                    if pad:
+                        _write_partial_query_tile(qpart, kflat[k0:k0 + visible, 0], wpart, output[:, 0])
+                    else:
+                        run(qpart.unsqueeze(0), kflat[k0:k0+visible].unsqueeze(0),
+                            wpart.unsqueeze(0), _out_indices=output.unsqueeze(0))
+                    start = end
+                q0, k0 = qe, ke
+            return _out_indices, None
     valid_rows = None
     if layout == 0:
         B, S1 = query.shape[:2]
@@ -9108,10 +9280,10 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
             weights = torch.cat(padded_weights)
             valid_rows = torch.tensor(out_rows, dtype=torch.int64, device=dev)
     # Reuse score storage across groups of query rows for single-sequence indexing.
-    training_square = rows == max_k == 16384
+    training_square = max_k == 16384 and rows <= max_k
     long_scores = (rows < max_k and
                    rows * ((max_k + 16383) // 16384 * 16384) * 4 > 72 * 1024**3)
-    packed_rect = (_tile_workspace is None and rows >= 1024 and max_k >= 32768
+    packed_rect = (_tile_workspace is None and rows >= 8 and max_k >= 16384
                    and max_k - rows >= sparse_count)
     if ((training_square or packed_rect or long_scores)
             and layout in (0, 1) and qlens == [rows] and klens == [max_k]
@@ -9132,38 +9304,66 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
         if training_square:
             rv,tko,tvi,_,nt,_,first,_,_ = _row_metadata(dev,torch.npu.current_stream(dev),0,3,rows,8,(rows,),(max_k,),(0,),sparse_count)
             as_arg=lambda x:_tensor_arg(x,layout_tag=tla.arch.RowMajor)
-            prefix=[as_arg(rv[:2048]),as_arg(indices.view(rows,2048)[:2048]),2048,2048]
-            _artifact(("all-visible",2048,2048),li_visible_indices,prefix)(*prefix[:2],block_num=64)
+            if first:
+                count = first * 8
+                prefix=[as_arg(rv[:count]),as_arg(indices.view(rows,2048)[:count]),count,2048]
+                _artifact(("all-visible",count,2048),li_visible_indices,prefix)(*prefix[:2],block_num=64)
             q2,k2,w2,_=_prepare(q,k,w,[max_k],0,rows,native_weights=True)
             scratch=torch.empty((256,16384),device=dev,dtype=torch.float32)
             rng=torch.empty((rows,2),device=dev,dtype=torch.float32)
             flags,bn,sn,dirty,blen=torch.zeros((5,rows),device=dev,dtype=torch.int32).unbind()
             thr=torch.empty(rows,device=dev,dtype=torch.float32)
-            args=[as_arg(x) for x in (q2,k2,w2,tko,tvi,scratch,rng,rv,indices.view(rows,2048),flags,bn,sn,thr,dirty,blen,w2.float())]
-            args.extend([32,128,8,16384,nt,True,first])
-            _artifact(("ring16",q2.dtype),li_ring16,args)(*args[:16],block_num=32)
+            args=[as_arg(x) for x in (q2,k2,w2,tko,tvi,scratch,rng,rv,indices.view(rows,2048),flags,bn,sn,thr,dirty,blen,w2)]
+            args.extend([32,128,8,16384,nt,rows==16384,first])
+            _artifact(("ring16",q2.dtype,nt,first),li_ring16,args)(*args[:16],block_num=32)
             return (indices if layout==0 else indices.squeeze(0)),None
         # The fused shortlist can drop a valid TopK key at 1K x 100K.
         # Use separate scoring and selection launches with bounded workspace.
         phased_rect = (rows, max_k) == (1024, 102400)
         if packed_rect and not phased_rect:
             rv,tko,tvi,_,nt,_,_,min_vis,_=_row_metadata(dev,torch.npu.current_stream(dev),0,3,rows,8,(rows,),(max_k,),(0,),2048)
-            q2,k2,w2,_=_prepare(q,k,w,[max_k],0,rows)
+            q2,k2,w2,_=_prepare(q,k,w,[max_k],0,rows,raw_keys=True)
+            remainder = max_k % 128
+            partial_block = max_k // 128 if remainder else -1
+            last_key = torch.nn.functional.pad(k2[-remainder:], (0, 0, 0, 128-remainder)) if remainder else k2
+            as_last_key = _tensor_arg(last_key,layout_tag=tla.arch.RowMajor)
             pad=(max_k+16383)//16384*16384
-            stride=(pad//128-8)*(32 if pad<=49152 else 16)+1024
-            scratch=torch.empty((256,pad),dtype=torch.float32,device=dev)
-            pk=torch.empty((258,stride),dtype=torch.float32,device=dev)
+            compact = (pad > 65536 or (pad == 65536 and max_k-rows>=2048)) and nt >= 32
+            pack_width = 32 if pad <= 49152 or (compact and pad <= 262144) else 16
+            pack_width = 32 if compact and pad >= 524288 else pack_width
+            block_keys = 1024 if compact and pad >= 524288 else 128
+            stride = (pad//block_keys-1024//block_keys)*pack_width + 1024
+            blocks = min(nt, 32)
+            if compact:
+                arena=torch.empty(258*stride,dtype=torch.float32,device=dev)
+                repair_blocks=min(32,arena.numel()//pad)
+                pk=arena
+                scratch=arena[:repair_blocks*pad]
+            else:
+                scratch=torch.empty((blocks*8,pad),dtype=torch.float32,device=dev)
+                pk=torch.empty((blocks*8+2,stride),dtype=torch.float32,device=dev)
             ranges=torch.empty((rows,2),dtype=torch.float32,device=dev)
             cuts,thr=torch.empty((2,rows),dtype=torch.float32,device=dev).unbind()
-            ov,flags,bn,sn,dirty,blen=torch.empty((6,rows),dtype=torch.int32,device=dev).unbind()
+            ov,flags,bn,sn,dirty,blen=torch.zeros((6,rows),dtype=torch.int32,device=dev).unbind()
             bi=torch.empty((256,1024),dtype=torch.int32,device=dev)
             args=[_tensor_arg(x,layout_tag=tla.arch.RowMajor) for x in (q2,k2,w2,tko,tvi,scratch,ranges,cuts,pk,thr,ov,rv,indices.view(rows,2048),flags,bi,bn,sn,thr,dirty,blen)]
-            slope=_cut_slope_for(max_k)
-            if (rows==16384 or (rows==8192 and max_k==32768)) and max_k<=98304:
+            slope=_cut_slope_for(max_k, 6800.0 if compact and max_k>262144 else 5000.0)
+            if max_k<=98304:
                 margin=1.45 if max_k<98304 else 1.55
                 slope=(_inv_norm(1-min(.25,margin*2048/min_vis))-1.766)/3.532
-            kernel=_artifact(("ring-packed",pad,nt,q2.dtype,slope),li_ring_packed,[*args,32,128,8,pad,nt,slope])
-            kernel(*args,block_num=32)
+            def launch(schedule_arg, compact_only, replay, blocks):
+                packed_args = [*args,32,128,8,pad,nt,schedule_arg,as_last_key,partial_block,slope,compact_only,replay]
+                kernel = _artifact(("ring-packed",pad,nt,q2.dtype,partial_block,slope,compact_only,replay),
+                                   li_ring_packed,packed_args)
+                kernel(*args,schedule_arg,as_last_key,block_num=blocks)
+            launch(args[3],compact,False,blocks)
+            if compact:
+                # Recompute only the failed rows, reusing the shortlist arena on the same stream.
+                mask = flags.ne(0).int()
+                order = torch.argsort(mask.float(), descending=True).int()
+                schedule = torch.cat((order,mask.sum(dtype=torch.int32).view(1)))
+                as_schedule = _tensor_arg(schedule,layout_tag=tla.arch.RowMajor)
+                launch(as_schedule,False,True,repair_blocks)
             return (indices if layout==0 else indices.squeeze(0)),None
         chunk_rows = 256 if phased_rect else 8192
         for start in range(0, rows, chunk_rows):
