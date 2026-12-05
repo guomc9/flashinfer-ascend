@@ -285,3 +285,33 @@ def test_tnd_admission_per_segment(monkeypatch, qs, ks, expected):
     assert invocation.attributes["actual_seq_lengths_key"] == ks
     with pytest.raises(ValueError, match="cover T1 and T2"):
         operator.infer(dict(args, actual_seq_lengths_query=[1]), None)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_tnd_partial_final_tile_preserves_topk(dt_device, dtype):
+    import torch
+    import torch_npu
+    import flashinfer
+
+    q_ends, k_ends = [8192, 16385], [16384, 49153]
+    generator = torch.Generator().manual_seed(571)
+    q, k, weights = [
+        torch.randn(shape, dtype=getattr(torch, dtype), generator=generator)
+        for shape in ((q_ends[-1], 32, 128), (k_ends[-1], 1, 128), (q_ends[-1], 32))
+    ]
+    inputs = [torch_npu.npu_format_cast(t.npu(), 2) for t in (q, k, weights)]
+    indices = flashinfer.lightning_indexer(
+        *inputs, backend="catlass_dsl", actual_seq_lengths_query=q_ends,
+        actual_seq_lengths_key=k_ends,
+    ).reshape(-1, 2048)
+    # The single remaining query used to overwrite the preceding seven rows.
+    for row in range(q_ends[-1] - 8, q_ends[-1]):
+        visible_end = k_ends[-1] - q_ends[-1] + row + 1
+        scores = torch.cat([
+            ((q[row].float() @ block[:, 0].float().T).relu() * weights[row, :, None].float()).sum(0)
+            for block in k[k_ends[0]:visible_end].split(8192)
+        ])
+        expected = scores.argsort(descending=True, stable=True)[:2048].int().sort().values
+        torch.testing.assert_close(indices[row].cpu().sort().values, expected, atol=0, rtol=0)
