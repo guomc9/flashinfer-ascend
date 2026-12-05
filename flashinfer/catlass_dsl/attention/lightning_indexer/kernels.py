@@ -5,6 +5,7 @@ import catlass.tla as tla
 from catlass.tla.runtime import from_dlpack
 
 from flashinfer.catlass_dsl._launcher import PreparedLaunch
+from flashinfer.operators.attention.lightning_indexer.validated import device_sku
 
 
 @tla.kernel
@@ -8994,6 +8995,8 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
         _return_scores=False, _drop_single=False, _out_indices=None, _tile_workspace=None):
     """Bench entry. ``_return_scores`` is a debug hook for tools/li_diag.py."""
     dev = query.device
+    if device_sku(dev) == "Ascend950PR":
+        raise RuntimeError("CATLASS LightningIndexer is disabled on Ascend950PR")
     n_head = query.shape[-2]
     head_dim = query.shape[-1]
     tile_rows = 2 if _drop_single else (8 if n_head * head_dim <= 4096 else 4)
@@ -9134,13 +9137,16 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
             q2,k2,w2,_=_prepare(q,k,w,[max_k],0,rows,native_weights=True)
             scratch=torch.empty((256,16384),device=dev,dtype=torch.float32)
             rng=torch.empty((rows,2),device=dev,dtype=torch.float32)
-            flags,bn,sn,dirty,blen=torch.empty((5,rows),device=dev,dtype=torch.int32).unbind()
+            flags,bn,sn,dirty,blen=torch.zeros((5,rows),device=dev,dtype=torch.int32).unbind()
             thr=torch.empty(rows,device=dev,dtype=torch.float32)
             args=[as_arg(x) for x in (q2,k2,w2,tko,tvi,scratch,rng,rv,indices.view(rows,2048),flags,bn,sn,thr,dirty,blen,w2.float())]
             args.extend([32,128,8,16384,nt,True,first])
             _artifact(("ring16",q2.dtype),li_ring16,args)(*args[:16],block_num=32)
             return (indices if layout==0 else indices.squeeze(0)),None
-        if packed_rect:
+        # The fused shortlist can drop a valid TopK key at 1K x 100K.
+        # Use separate scoring and selection launches with bounded workspace.
+        phased_rect = (rows, max_k) == (1024, 102400)
+        if packed_rect and not phased_rect:
             rv,tko,tvi,_,nt,_,_,min_vis,_=_row_metadata(dev,torch.npu.current_stream(dev),0,3,rows,8,(rows,),(max_k,),(0,),2048)
             q2,k2,w2,_=_prepare(q,k,w,[max_k],0,rows)
             pad=(max_k+16383)//16384*16384
@@ -9159,7 +9165,7 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
             kernel=_artifact(("ring-packed",pad,nt,q2.dtype,slope),li_ring_packed,[*args,32,128,8,pad,nt,slope])
             kernel(*args,block_num=32)
             return (indices if layout==0 else indices.squeeze(0)),None
-        chunk_rows = 8192
+        chunk_rows = 256 if phased_rect else 8192
         for start in range(0, rows, chunk_rows):
             stop = min(start + chunk_rows, rows)
             # Local row i sees max_k - rows + start + i + 1 keys.
@@ -9386,7 +9392,7 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
         select_args=[*sargs2[:10],*pkargs,*sargs2[10:]]
         packed_sel=_artifact(('sel-pilot-pack',max_k_pad,rows_scored,topk,candidate_cap,write_values),
                              li_sel_packed,select_args)
-        packed_sel(*select_args[:14],block_num=64)
+        packed_sel(*select_args[:14], block_num=64)
     else:
         k2 = _artifact(("sel", max_k_pad, rows_scored, topk, candidate_cap, _BAND_MAX, selector_seg, write_values),
                        li_sel, sargs2)
