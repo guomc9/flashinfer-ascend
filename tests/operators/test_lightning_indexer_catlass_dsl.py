@@ -259,3 +259,29 @@ def test_rejects_other_indexer_parameters(packed, heads, dim, topk, error):
                 weights=tensor((8192, heads)), sparse_count=topk)
     with pytest.raises(ValueError, match=error):
         infer(args, None)
+
+
+@pytest.mark.parametrize("qs,ks,expected", [
+    ((32769, 65538), (530000, 1060000), "yes"),
+    ((4096, 16384), (16384, 32768), "no"),
+    ((8192, 16384), (8192, 32768), "no"),
+    ((8192, 73729), (16384, 32768), "no"),
+    ((8192, 16384), (16384, 1064961), "no"),
+    ((8192, 8192), (16384, 32768), "no"),
+])
+def test_tnd_admission_per_segment(monkeypatch, qs, ks, expected):
+    from types import SimpleNamespace
+    from flashinfer.operators.attention.lightning_indexer import operator
+
+    monkeypatch.setattr(operator, "device_sku", lambda device: "Ascend950DT")
+    def tensor(shape):
+        return SimpleNamespace(dtype="float16", device="npu:0", shape=shape)
+    args = dict(query=tensor((qs[-1], 32, 128)), key=tensor((ks[-1], 1, 128)),
+                weights=tensor((qs[-1], 32)), sparse_count=2048,
+                actual_seq_lengths_query=qs, actual_seq_lengths_key=ks)
+    invocation = operator.infer(args, None)
+    assert dict(invocation.specializations)["li_validated_case"] == expected
+    assert invocation.attributes["actual_seq_lengths_query"] == qs
+    assert invocation.attributes["actual_seq_lengths_key"] == ks
+    with pytest.raises(ValueError, match="cover T1 and T2"):
+        operator.infer(dict(args, actual_seq_lengths_query=[1]), None)
