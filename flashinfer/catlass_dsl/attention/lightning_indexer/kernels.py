@@ -8281,7 +8281,7 @@ def li_ring_select_packed(slab,r,
     pack_width = 32 if max_k_pad <= 49152 or (compact_only and max_k_pad <= 262144) else 16
     paired = compact_only and max_k_pad >= 524288
     pack_width = 32 if paired else pack_width
-    block_keys = 1024 if paired else 128
+    block_keys = (512 if max_k_pad < 786432 else 1024) if paired else 128
     pack_prefix = 1024 - (1024 // block_keys) * pack_width
     pack_stride = (max_k_pad // block_keys) * pack_width + pack_prefix
     pack_shift = 5 if pack_width == 32 else 4
@@ -8497,7 +8497,7 @@ def li_ring_select_packed(slab,r,
                     i = tla.tile_view(cand_i_t, tla.make_shape(64),
                                       tla.make_coord(group)).load()
                     packed_i=i
-                    mapped=tla.add(tla.shift_left(tla.shift_right(tla.sub(packed_i,pack_prefix),pack_shift),10 if paired else 7),tla.bitwise_and(x.bitcast(tla.Int32),tla.full(block_keys-1,tla.Int32)))
+                    mapped=tla.add(tla.shift_left(tla.shift_right(tla.sub(packed_i,pack_prefix),pack_shift),(9 if block_keys == 512 else 10) if paired else 7),tla.bitwise_and(x.bitcast(tla.Int32),tla.full(block_keys-1,tla.Int32)))
                     is_encoded=tla.bitwise_and(tla.cmp(tla.full(decode_flag,i32),zero,"gt"),tla.cmp(packed_i,1024,"ge"))
                     i=tla.where(is_encoded,mapped,packed_i)
                     valid = tla.cmp(tla.add(lane, group * 64), live, "lt")
@@ -8605,7 +8605,7 @@ def li_ring_packed(
     pack_width = 32 if max_k_pad <= 49152 or (compact_only and max_k_pad <= 262144) else 16
     paired = compact_only and max_k_pad >= 524288
     pack_width = 32 if paired else pack_width
-    block_keys = 1024 if paired else 128
+    block_keys = (512 if max_k_pad < 786432 else 1024) if paired else 128
     pack_prefix = 1024 - (1024 // block_keys) * pack_width
     pack_stride = (max_k_pad // block_keys) * pack_width + pack_prefix
     slab=tla.allocate(54400,tla.Float32,tla.AddressSpace.ub,256)
@@ -8946,16 +8946,16 @@ def li_ring_packed(
                                 row_dst=tla.tile_view(joined,tla.make_shape(1,pack_width),tla.make_coord(r,0))
                                 cnt=tla.tile_view(first_count,tla.make_shape(64),tla.make_coord(r))
                                 prev=zero_i
-                                if (pair*2+slot)%8==0:
+                                if (pair*2+slot)%(block_keys//128)==0:
                                     row_dst.store(tla.full(float("-inf"),tla.Float32),mask=tla.cmp(lanes,tla.full(pack_width,tla.Int32),"lt"))
                                 else:
                                     prev=cnt.load()
                                 if pair*2+slot<nkb:
                                     cnt.store(tla.add(prev,tla.add(n0,n1)))
                                     ovreg=tla.max(ovreg,tla.add(prev,tla.add(n0,n1)))
-                                    idx0=tla.add(lanes,(kb%8)*128)
-                                    bits0=tla.bitwise_or(tla.bitwise_and(acc0.bitcast(tla.Int32),tla.full(-1024,tla.Int32)),idx0)
-                                    bits1=tla.bitwise_or(tla.bitwise_and(acc1.bitcast(tla.Int32),tla.full(-1024,tla.Int32)),tla.add(idx0,64))
+                                    idx0=tla.add(lanes,(kb%(block_keys//128))*128)
+                                    bits0=tla.bitwise_or(tla.bitwise_and(acc0.bitcast(tla.Int32),tla.full(-block_keys,tla.Int32)),idx0)
+                                    bits1=tla.bitwise_or(tla.bitwise_and(acc1.bitcast(tla.Int32),tla.full(-block_keys,tla.Int32)),tla.add(idx0,64))
                                     pos=tla.add(lanes,prev)
                                     m0=tla.bitwise_and(tla.cmp(lanes,n0,"lt"),tla.cmp(pos,tla.full(pack_width,tla.Int32),"lt"))
                                     tla.scatter(row_dst,tla.squeeze(bits0.bitcast(tla.Float32),keep0),pos.bitcast(tla.UInt32),mask=m0)
@@ -9018,7 +9018,7 @@ def li_ring_packed(
                             tla.copy(tla.make_tensor(packed_values.ptr+row_start+kb.to(tla.Int64)*tla.Int64(128),sample_dst),score_view)
                         elif tla.const_expr(paired):
                             if tla.const_expr(slot==1):
-                                pack_off=row_start+tla.Int64(pack_prefix)+(pair//4).to(tla.Int64)*tla.Int64(pack_width)
+                                pack_off=row_start+tla.Int64(pack_prefix)+(pair//(block_keys//256)).to(tla.Int64)*tla.Int64(pack_width)
                                 pl=tla.make_layout(tla.make_shape(rows_per_aiv,pack_width),tla.make_stride(pack_stride,1),layoutTag=tla.arch.RowMajor)
                                 tla.copy(tla.make_tensor(packed_values.ptr+pack_off,pl),joined)
                             tla.pipe_barrier(tla.pipes.ALL)
@@ -9339,7 +9339,7 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
             compact = (pad > 65536 or (pad == 65536 and max_k-rows>=2048)) and nt >= 32
             pack_width = 32 if pad <= 49152 or (compact and pad <= 262144) else 16
             pack_width = 32 if compact and pad >= 524288 else pack_width
-            block_keys = 1024 if compact and pad >= 524288 else 128
+            block_keys = (512 if pad < 786432 else 1024) if compact and pad >= 524288 else 128
             stride = (pad//block_keys-1024//block_keys)*pack_width + 1024
             blocks = min(nt, 32)
             if compact:
