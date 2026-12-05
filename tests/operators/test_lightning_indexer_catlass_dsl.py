@@ -190,7 +190,7 @@ def test_lightning_indexer_1k_100k_topk_membership(dt_device, dtype, layout):
 
 
 @pytest.mark.parametrize("sku,shape,expected", [
-    ("Ascend950PR", (1024, 102400), "no"), ("Ascend950DT", (1024, 102400), "no"),
+    ("Ascend950PR", (1024, 102400), "no"), ("Ascend950DT", (1024, 102400), "yes"),
     ("Ascend950PR", (16384, 16384), "no"), ("Ascend950DT", (16384, 16384), "yes"),
     ("Ascend950", (16384, 16384), "no"),
 ])
@@ -231,6 +231,8 @@ def test_public_sequence_window(monkeypatch, layout, dtype):
 
     for q, k, expected in [
         (8191, 16384, "no"), (65537, 16384, "no"),
+        (1024, 102400, "yes"), (1024, 102399, "no"), (4096, 4096, "yes"),
+        (4096, 8192, "no"), (4096, 16384, "yes"),
         (8192, 16383, "no"), (8192, 1048577, "no"),
         (8192, 16384, "yes"), (65536, 1048576, "yes"),
         (16384, 32768, "yes"), (65536, 32768, "yes"),
