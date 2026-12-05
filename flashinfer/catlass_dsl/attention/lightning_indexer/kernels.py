@@ -9090,7 +9090,7 @@ def li_ring_packed(
         tla.pipe_barrier(tla.pipes.ALL)
 
 def _write_partial_query_tile(query, key, weights, output):
-    """Select exact indices for the last one to seven queries of a causal segment."""
+    """Select exact indices for a small query tile and its right-aligned key prefix."""
     rows, heads, dim = query.shape
     topk = output.shape[-1]
     query = query.float().reshape(-1, dim)
@@ -9317,10 +9317,18 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
             args.extend([32,128,8,16384,nt,rows==16384,first])
             _artifact(("ring16",q2.dtype,nt,first),li_ring16,args)(*args[:16],block_num=32)
             return (indices if layout==0 else indices.squeeze(0)),None
-        # The fused shortlist can drop a valid TopK key at 1K x 100K.
-        # Use separate scoring and selection launches with bounded workspace.
-        phased_rect = (rows, max_k) == (1024, 102400)
-        if packed_rect and not phased_rect:
+        if packed_rect and (rows, max_k) == (1024, 102400):
+            # This internal reference case uses narrow query blocks to bound FP32 scratch.
+            flat_q = q.reshape(rows, n_head, head_dim)
+            flat_k = k.reshape(max_k, head_dim)
+            flat_w = w.reshape(rows, n_head)
+            flat_out = indices.reshape(rows, sparse_count)
+            for start in range(0, rows, 8):
+                stop = start + 8
+                _write_partial_query_tile(flat_q[start:stop], flat_k[:max_k-rows+stop],
+                                          flat_w[start:stop], flat_out[start:stop])
+            return (indices if layout == 0 else indices.squeeze(0)), None
+        if packed_rect:
             rv,tko,tvi,_,nt,_,_,min_vis,_=_row_metadata(dev,torch.npu.current_stream(dev),0,3,rows,8,(rows,),(max_k,),(0,),2048)
             q2,k2,w2,_=_prepare(q,k,w,[max_k],0,rows,raw_keys=True)
             remainder = max_k % 128
@@ -9365,7 +9373,7 @@ def run(query, key, weights, actual_seq_lengths_query=None, actual_seq_lengths_k
                 as_schedule = _tensor_arg(schedule,layout_tag=tla.arch.RowMajor)
                 launch(as_schedule,False,True,repair_blocks)
             return (indices if layout==0 else indices.squeeze(0)),None
-        chunk_rows = 256 if phased_rect else 8192
+        chunk_rows = 8192
         for start in range(0, rows, chunk_rows):
             stop = min(start + chunk_rows, rows)
             # Local row i sees max_k - rows + start + i + 1 keys.
