@@ -3,6 +3,8 @@
 from flashinfer.operators import Invocation, OperatorDefinition, OutputSpec
 from flashinfer.runtime import InferenceSpec
 
+from .validated import device_sku
+
 
 def infer(arguments, layouts):
     q, k, w = (arguments[name] for name in ("query", "key", "weights"))
@@ -17,14 +19,14 @@ def infer(arguments, layouts):
         raise ValueError("query, key and weights must share device and FP16/BF16 dtype")
     if arguments["sparse_count"] != 2048:
         raise ValueError("this implementation supports sparse_count=2048")
-    for length, maximum in ((q.shape[-3], 65536), (k.shape[-3], 1048576)):
-        if not 1024 <= length <= maximum or length % 1024:
-            raise ValueError("sequence lengths must be multiples of 1024 in the supported range")
     if layouts and any(v != "ND" for v in layouts.values()):
         raise ValueError("LightningIndexer requires ND storage")
+    s1, s2 = q.shape[-3], k.shape[-3]
+    admitted = 8192 <= s1 <= 65536 and 16384 <= s2 <= 1048576 and device_sku(q.device) == "Ascend950DT"
     return Invocation(
         (q, k, w), (OutputSpec((*q.shape[:-2], 1, 2048), "int32", q.device),), {},
         InferenceSpec(compute_dtype=dtype, accumulator_dtype="float32", causal=True),
+        specializations=(("li_validated_case", "yes" if admitted else "no"),),
     )
 
 
