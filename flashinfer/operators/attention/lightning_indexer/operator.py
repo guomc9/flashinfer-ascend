@@ -38,16 +38,15 @@ def infer(arguments, layouts):
     q_ends = arguments.get("actual_seq_lengths_query")
     k_ends = arguments.get("actual_seq_lengths_key")
     attributes = {}
-    short_case = (s1, s2) in ((1024, 102400), (4096, 4096), (4096, 16384))
     if q_ends is None and k_ends is None:
-        in_range = short_case or (8192 <= s1 <= 65536 and 16384 <= s2 <= 1048576)
+        in_range = 8192 <= s1 <= 65536 and 16384 <= s2 <= 1048576
     else:
         if len(q.shape) != 3 or q_ends is None or k_ends is None:
             raise ValueError("TND requires both cumulative length lists when either is supplied")
         if not q_ends or len(q_ends) != len(k_ends) or q_ends[-1] != s1 or k_ends[-1] != s2:
             raise ValueError("TND cumulative lengths must cover T1 and T2 with equal batch counts")
         q_ends, k_ends = tuple(q_ends), tuple(k_ends)
-        in_range = (short_case and len(q_ends) == 1) or _valid_segments(q_ends, k_ends)
+        in_range = _valid_segments(q_ends, k_ends)
         attributes = dict(actual_seq_lengths_query=q_ends, actual_seq_lengths_key=k_ends)
     admitted = in_range and device_sku(q.device) == "Ascend950DT"
     return Invocation(
