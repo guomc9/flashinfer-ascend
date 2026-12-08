@@ -64,7 +64,7 @@ def test_lightning_indexer_contract_and_dispatch(packed):
     result = infer(args, None)
     assert result.outputs[0].shape == prefix + (1024, 1, 2048)
     assert result.outputs[0].dtype == "int32"
-    assert dict(result.specializations)["li_validated_case"] == "no"
+    assert dict(result.specializations)["li_sequence_window"] == "unsupported"
     from dataclasses import replace
 
     (expected,) = KERNELS
@@ -124,7 +124,7 @@ def test_unprofitable_lightning_indexer_rejected_before_launch(backend):
 
     inputs = tuple(torch_npu.npu_format_cast(torch.zeros(shape, dtype=torch.float16, device="npu"), 2)
                    for shape in ((1, 1024, 32, 128), (1, 4096, 1, 128), (1, 1024, 32)))
-    with pytest.raises(DispatchError, match="li_validated_case"):
+    with pytest.raises(DispatchError, match="li_sequence_window"):
         flashinfer.lightning_indexer(*inputs, backend=backend)
 
 @pytest.mark.real_compile
@@ -189,14 +189,18 @@ def test_lightning_indexer_1k_100k_topk_membership(dt_device, dtype, layout):
                                    atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("sku,shape,expected", [
-    ("Ascend950PR", (1024, 102400), "no"), ("Ascend950DT", (1024, 102400), "no"),
-    ("Ascend950PR", (16384, 16384), "no"), ("Ascend950DT", (16384, 16384), "yes"),
-    ("Ascend950", (16384, 16384), "no"),
+@pytest.mark.parametrize("sku,shape,expected_sku,expected_window", [
+    ("Ascend950PR", (1024, 102400), "Ascend950PR", "unsupported"),
+    ("Ascend950DT", (1024, 102400), "Ascend950DT", "unsupported"),
+    ("Ascend950PR", (16384, 16384), "Ascend950PR", "supported"),
+    ("Ascend950DT", (16384, 16384), "Ascend950DT", "supported"),
+    ("Ascend950", (16384, 16384), "Ascend950", "supported"),
 ])
-def test_device_admission(monkeypatch, sku, shape, expected):
+def test_device_admission(monkeypatch, sku, shape, expected_sku, expected_window):
+    from dataclasses import replace
     from types import SimpleNamespace
     from flashinfer.operators.attention.lightning_indexer import operator
+    from tests.inventory.lightning_indexer_catlass_dsl import KERNELS
 
     monkeypatch.setattr(operator, "device_sku", lambda device: sku)
     def tensor(shape):
@@ -205,7 +209,15 @@ def test_device_admission(monkeypatch, sku, shape, expected):
     nq, nk = shape
     args = dict(query=tensor((1, nq, 32, 128)), key=tensor((1, nk, 1, 128)),
                 weights=tensor((1, nq, 32)), sparse_count=2048)
-    assert dict(operator.infer(args, None).specializations)["li_validated_case"] == expected
+    inv = operator.infer(args, None)
+    specs = dict(inv.specializations)
+    assert specs["device_sku"] == expected_sku
+    assert specs["li_sequence_window"] == expected_window
+    (expected_kernel,) = KERNELS
+    sig = replace(expected_kernel.smoke_signature, specializations=inv.specializations + (("tensor_contract", "supported"),))
+    reasons = " ".join(expected_kernel.capability.cases[0].unsupported_reasons(sig))
+    assert ("device_sku" in reasons) == (expected_sku != "Ascend950DT")
+    assert ("li_sequence_window" in reasons) == (expected_window != "supported")
 
 
 def test_950pr_rejected_before_tiling(monkeypatch):
@@ -230,17 +242,19 @@ def test_public_sequence_window(monkeypatch, layout, dtype):
         return SimpleNamespace(dtype=dtype, device="npu:0", shape=prefix + shape)
 
     for q, k, expected in [
-        (8191, 16384, "no"), (65537, 16384, "no"),
-        (1024, 102400, "no"), (1024, 102399, "no"), (4096, 4096, "no"),
-        (4096, 8192, "no"), (4096, 16384, "no"),
-        (8192, 16383, "no"), (8192, 1048577, "no"),
-        (8192, 16384, "yes"), (65536, 1048576, "yes"),
-        (16384, 32768, "yes"), (65536, 32768, "yes"),
-        (8192, 33 * 1024, "yes"), (8193, 16385, "yes"),
+        (8191, 16384, "unsupported"), (65537, 16384, "unsupported"),
+        (1024, 102400, "unsupported"), (1024, 102399, "unsupported"), (4096, 4096, "unsupported"),
+        (4096, 8192, "unsupported"), (4096, 16384, "unsupported"),
+        (8192, 16383, "unsupported"), (8192, 1048577, "unsupported"),
+        (8192, 16384, "supported"), (65536, 1048576, "supported"),
+        (16384, 32768, "supported"), (65536, 32768, "supported"),
+        (8192, 33 * 1024, "supported"), (8193, 16385, "supported"),
     ]:
         args = dict(query=tensor((q, 32, 128)), key=tensor((k, 1, 128)),
                     weights=tensor((q, 32)), sparse_count=2048)
-        assert dict(operator.infer(args, None).specializations)["li_validated_case"] == expected
+        specs = dict(operator.infer(args, None).specializations)
+        assert specs["device_sku"] == "Ascend950DT"
+        assert specs["li_sequence_window"] == expected
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["BSND", "TND"])
@@ -264,12 +278,12 @@ def test_rejects_other_indexer_parameters(packed, heads, dim, topk, error):
 
 
 @pytest.mark.parametrize("qs,ks,expected", [
-    ((32769, 65538), (530000, 1060000), "yes"),
-    ((4096, 16384), (16384, 32768), "no"),
-    ((8192, 16384), (8192, 32768), "no"),
-    ((8192, 73729), (16384, 32768), "no"),
-    ((8192, 16384), (16384, 1064961), "no"),
-    ((8192, 8192), (16384, 32768), "no"),
+    ((32769, 65538), (530000, 1060000), "supported"),
+    ((4096, 16384), (16384, 32768), "unsupported"),
+    ((8192, 16384), (8192, 32768), "unsupported"),
+    ((8192, 73729), (16384, 32768), "unsupported"),
+    ((8192, 16384), (16384, 1064961), "unsupported"),
+    ((8192, 8192), (16384, 32768), "unsupported"),
 ])
 def test_tnd_admission_per_segment(monkeypatch, qs, ks, expected):
     from types import SimpleNamespace
@@ -282,7 +296,9 @@ def test_tnd_admission_per_segment(monkeypatch, qs, ks, expected):
                 weights=tensor((qs[-1], 32)), sparse_count=2048,
                 actual_seq_lengths_query=qs, actual_seq_lengths_key=ks)
     invocation = operator.infer(args, None)
-    assert dict(invocation.specializations)["li_validated_case"] == expected
+    specs = dict(invocation.specializations)
+    assert specs["device_sku"] == "Ascend950DT"
+    assert specs["li_sequence_window"] == expected
     assert invocation.attributes["actual_seq_lengths_query"] == qs
     assert invocation.attributes["actual_seq_lengths_key"] == ks
     with pytest.raises(ValueError, match="cover T1 and T2"):

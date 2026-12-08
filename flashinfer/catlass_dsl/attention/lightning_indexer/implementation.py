@@ -15,7 +15,8 @@ IMPLEMENTATION = CatlassDslImplementation(
         physical_layouts=("ND",), contiguous=True,
         cases=(CapabilityCase(name="dense_causal_topk", compute_dtypes=("float16", "bfloat16"),
                               accumulator_dtypes=("float32",), causal_values=(True,),
-                              specializations=(("li_validated_case", ("yes",)),)),),
+                              specializations=(("device_sku", ("Ascend950DT",)),
+                                               ("li_sequence_window", ("supported",)))),),
         specializations=(("tensor_contract", ("supported",)),),
     ),
     constraints=KernelConstraints(
