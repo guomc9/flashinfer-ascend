@@ -48,11 +48,14 @@ def infer(arguments, layouts):
         q_ends, k_ends = tuple(q_ends), tuple(k_ends)
         in_range = _valid_segments(q_ends, k_ends)
         attributes = dict(actual_seq_lengths_query=q_ends, actual_seq_lengths_key=k_ends)
-    admitted = in_range and device_sku(q.device) == "Ascend950DT"
+    sku = device_sku(q.device) or "unknown"
     return Invocation(
         (q, k, w), (OutputSpec((*q.shape[:-2], 1, 2048), "int32", q.device),), attributes,
         InferenceSpec(compute_dtype=dtype, accumulator_dtype="float32", causal=True),
-        specializations=(("li_validated_case", "yes" if admitted else "no"),),
+        specializations=(
+            ("device_sku", sku),
+            ("li_sequence_window", "supported" if in_range else "unsupported"),
+        ),
     )
 
 
