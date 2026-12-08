@@ -1,6 +1,5 @@
 """Build the model integration wheel from the distributed Flash Lab 0.2.8 wheel."""
 import argparse
-import ast
 import base64
 import csv
 import hashlib
@@ -15,43 +14,21 @@ TAG = "3sfa16kpr24"
 TARGET = "flash_lab_dsl/operators/_sparse_forward/_a5dt_v3/"
 
 
-def _uncache_activation_bindings(source, filename):
-    """Remove the global store from the pinned launcher's existing binding function."""
-    tree = ast.parse(source, filename)
-    (helper,) = (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_tla_tensor")
-    stores = [
-        node for node in ast.walk(helper)
-        if isinstance(node, ast.Assign)
-        and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Subscript)
-        and isinstance(node.targets[0].value, ast.Name)
-        and node.targets[0].value.id == "_BINDING_CACHE"
-    ]
-    if len(stores) != 1:
-        raise ValueError(f"Expected one activation binding cache write in {filename}")
-    store = stores[0]
-    lines = source.splitlines(keepends=True)
-    # SMLA may write inside a conditional. Keep the suite valid and preserve
-    # its contiguous conversion and bound._torch_storage lifetime handling.
-    lines[store.lineno - 1 : store.end_lineno] = [
-        b" " * store.col_offset + b"pass  # Keep activation bindings local to the launch.\n"
-    ]
-    patched = b"".join(lines) + b"\n_SFA_BINDINGS_LAUNCH_LOCAL = True\n"
-    compile(patched, filename, "exec")
-    return patched
-
-
 def build(source, destination):
     if hashlib.sha256(source.read_bytes()).hexdigest() != SOURCE_SHA256:
         raise ValueError("Expected the original flash_lab_dsl 0.2.8 wheel")
     with ZipFile(source) as archive:
         files = {name: archive.read(name) for name in archive.namelist()}
-    for module in ("_smla_launch", "_sfa_launch"):
+    for module, owner in (("_smla_launch", "contiguous"), ("_sfa_launch", "value")):
         path = f"flash_lab_dsl/operators/_sparse_forward/{module}.py"
-        files[path] = _uncache_activation_bindings(files[path], path)
+        store = f"_BINDING_CACHE[key] = ({owner}, bound)".encode()
+        if files[path].count(store) != 1:
+            raise ValueError(f"Expected one activation binding cache write in {path}")
+        files[path] = files[path].replace(store, b"pass  # Do not retain activations across launches.")
+        files[path] += b"\n_SFA_BINDINGS_LAUNCH_LOCAL = True\n"
     directory = Path(__file__).resolve().parent
     for name in ("__init__.py", "layout.py", "sfa64.py", "sfa64_v2.py", "sfa64_v3.py",
-                 "map_compact.py", "bucket_v3.py", "sfa_row_order.py", "order_220.py", "training_suffix.py"):
+                 "map_compact.py", "bucket_v3.py", "sfa_row_order.py", "order_220.py"):
         files[TARGET + name] = directory.joinpath(name).read_text(encoding="utf-8").encode()
     repo = directory.parents[3]
     files[TARGET + "LICENSE"] = (repo / "LICENSES/CANN-Open-Software-License-2.0.txt").read_bytes()

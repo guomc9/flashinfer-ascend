@@ -38,13 +38,3 @@ python flashinfer/catlass_dsl/attention/sfa_a5dt_v3/build_flash_lab_wheel.py \
 python -m pip install --no-deps --force-reinstall \
   dist/flash_lab_dsl-0.2.8-3sfa16kpr24-py3-none-any.whl
 ```
-
-Build `3sfa16kpr24` binds activation tensors per launch in both Flash Lab
-forward launchers. With the original 0.2.8 wheel, the FlashInfer 16K entry
-uses the native BSND kernel for all rows. Install the rebuilt wheel to use
-the full-tile suffix and to apply the lifetime fix to Flash Lab fallback calls.
-
-On a free 950DT, run `python -m tools.check_sfa_16k_memory --expect-route suffix`
-from this checkout with the rebuilt wheel, or use `--expect-route native` with
-the original wheel. The check runs 16K forward and SFAG backward and reports
-the synchronized live, peak and post-release memory for each iteration.
