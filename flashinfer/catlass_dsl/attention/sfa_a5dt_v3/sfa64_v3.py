@@ -7,6 +7,7 @@ from .sfa64 import (
     _calculate_core_partition, _tla_tensor,
 )
 from .sfa64_v2 import _cached_compile
+from .training_suffix import _launch_full_suffix
 from .sfa64_v2 import _PagedOrPhysicalSFA, PreparedSFA as _V2Prepared
 from .sfa_row_order import order_sfa_rows
 from .map_compact import map_sfa_rows_compact
@@ -141,42 +142,6 @@ def run_bsnd_training(query, key, indices, query_rope, key_rope, scale_value):
                                    sfa64_bsnd_training_v3, args, constants)
         executor(*args, block_num=blocks)
         return output, maxima.view(batch, 1, seq, heads), sums.view(batch, 1, seq, heads)
-
-
-def _launch_full_suffix(query, key, indices, query_rope, key_rope, output, maxima, sums, scale, cores):
-    """Write eligible full top-k rows directly into the shared output buffers."""
-    seq = query.shape[1]
-    width = indices.shape[-1]
-    suffix = ((seq - (width - 1)) // cores) * cores
-    start = seq - suffix
-    if scale <= 0 or start <= 0 or suffix < width:
-        return seq
-
-    # Flash Lab is optional for the source checkout. Its full-tile executor is
-    # already included when the model uses the integration wheel.
-    try:
-        from flash_lab_dsl.operators._sparse_forward._full_kv_launch import launch_full, whole_sparse_rows
-        from flash_lab_dsl.operators._sparse_forward._smla_launch import _i32_cached
-    except ModuleNotFoundError as error:
-        if error.name != "flash_lab_dsl":
-            raise
-        return seq
-    rows = indices.view(seq, width)[start:]
-    if not whole_sparse_rows(rows, start + 1, 1, seq):
-        return seq
-
-    content = key.view(seq, 512)
-    rotary = key_rope.view(seq, 64)
-    packed = torch.cat((content, rotary), dim=-1)
-    launch_full(
-        query[:, start:].view(-1, 512), content, packed, rows,
-        _i32_cached([0, suffix], query.device), _i32_cached([0, seq], query.device),
-        maxima.flatten(), output[:, start:].view(-1, 512), maxima[2*start:].flatten(),
-        scale, 0, True, False,
-        rotary=(query_rope[:, start:].view(-1, 64), rotary, rotary),
-        sums=sums[2*start:].flatten(),
-    )
-    return start
 
 
 class PreparedSFA(_V2Prepared):

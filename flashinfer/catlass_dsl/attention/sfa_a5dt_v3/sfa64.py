@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import collections
 
 import torch
 import torch_npu  # noqa: F401  -- registers torch.npu
@@ -2917,12 +2916,6 @@ def sfa64_pa_rope_kernel(
 # ---------------------------------------------------------------------------------------------
 NPU_ARCH = "--npu-arch 3510"
 
-# Bounded FIFO (cap 64) keyed by `id(value)`: an unbounded cache would keep every
-# launch's output/workspace tensors alive forever.
-_BINDING_FIFO_CAP = 64
-_BINDING_CACHE = collections.OrderedDict()
-
-
 def _tla_tensor(value):
     """Bind a torch tensor zero-copy as a 2-D dynamic-layout TLA tensor.
 
@@ -2959,8 +2952,7 @@ def _placeholder(device, dtype):
     guard that is closed whenever the caller passed `None`, so both the read and
     the store path are folded away (IR: 0 `%argN` references for every
     guard-closed slot).  A placeholder is therefore never dereferenced, so
-    reusing one zero buffer is bitwise equivalent.  It also keeps `id()` stable,
-    so `_BINDING_CACHE` stops accumulating one entry per call.
+    reusing one zero buffer is bitwise equivalent.
     """
     key = (str(device), dtype)
     hit = _PLACEHOLDER_CACHE.get(key)
