@@ -10,7 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 SOURCE_SHA256 = "3a69496572615d8f0fa21c086d9b69f92e3a399ddb2b406fc0e17c2cd5cdf5f3"
 DIST = "flash_lab_dsl-0.2.8.dist-info/"
-TAG = "2sfa16kpr24"
+TAG = "3sfa16kpr24"
 TARGET = "flash_lab_dsl/operators/_sparse_forward/_a5dt_v3/"
 
 
@@ -19,6 +19,13 @@ def build(source, destination):
         raise ValueError("Expected the original flash_lab_dsl 0.2.8 wheel")
     with ZipFile(source) as archive:
         files = {name: archive.read(name) for name in archive.namelist()}
+    for module, owner in (("_smla_launch", "contiguous"), ("_sfa_launch", "value")):
+        path = f"flash_lab_dsl/operators/_sparse_forward/{module}.py"
+        store = f"_BINDING_CACHE[key] = ({owner}, bound)".encode()
+        if files[path].count(store) != 1:
+            raise ValueError(f"Expected one activation binding cache write in {path}")
+        files[path] = files[path].replace(store, b"pass  # Do not retain activations across launches.")
+        files[path] += b"\n_SFA_BINDINGS_LAUNCH_LOCAL = True\n"
     directory = Path(__file__).resolve().parent
     for name in ("__init__.py", "layout.py", "sfa64.py", "sfa64_v2.py", "sfa64_v3.py",
                  "map_compact.py", "bucket_v3.py", "sfa_row_order.py", "order_220.py"):

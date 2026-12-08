@@ -36,5 +36,5 @@ To keep the model's existing `flash_lab_dsl` imports, build from the original
 python flashinfer/catlass_dsl/attention/sfa_a5dt_v3/build_flash_lab_wheel.py \
   /path/to/flash_lab_dsl-0.2.8-py3-none-any.whl --out-dir dist
 python -m pip install --no-deps --force-reinstall \
-  dist/flash_lab_dsl-0.2.8-2sfa16kpr24-py3-none-any.whl
+  dist/flash_lab_dsl-0.2.8-3sfa16kpr24-py3-none-any.whl
 ```

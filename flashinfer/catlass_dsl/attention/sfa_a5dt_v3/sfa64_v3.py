@@ -156,10 +156,13 @@ def _launch_full_suffix(query, key, indices, query_rope, key_rope, output, maxim
     # already included when the model uses the integration wheel.
     try:
         from flash_lab_dsl.operators._sparse_forward._full_kv_launch import launch_full, whole_sparse_rows
-        from flash_lab_dsl.operators._sparse_forward._smla_launch import _i32_cached
+        from flash_lab_dsl.operators._sparse_forward import _smla_launch
     except ModuleNotFoundError as error:
         if error.name != "flash_lab_dsl":
             raise
+        return seq
+    # The stock Flash Lab cache holds the full storage behind each 16K suffix view.
+    if hasattr(_smla_launch, "_BINDING_CACHE") and not getattr(_smla_launch, "_SFA_BINDINGS_LAUNCH_LOCAL", False):
         return seq
     rows = indices.view(seq, width)[start:]
     if not whole_sparse_rows(rows, start + 1, 1, seq):
@@ -170,7 +173,7 @@ def _launch_full_suffix(query, key, indices, query_rope, key_rope, output, maxim
     packed = torch.cat((content, rotary), dim=-1)
     launch_full(
         query[:, start:].view(-1, 512), content, packed, rows,
-        _i32_cached([0, suffix], query.device), _i32_cached([0, seq], query.device),
+        _smla_launch._i32_cached([0, suffix], query.device), _smla_launch._i32_cached([0, seq], query.device),
         maxima.flatten(), output[:, start:].view(-1, 512), maxima[2*start:].flatten(),
         scale, 0, True, False,
         rotary=(query_rope[:, start:].view(-1, 64), rotary, rotary),
